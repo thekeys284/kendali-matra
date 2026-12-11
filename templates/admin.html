@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Panel Admin — Kendali Mitra PES SE2026</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">
+  <style>
+    body { background-color: #f4f6f9; }
+    .sidebar { min-height: 100vh; width: 255px; background: #0f172a; color: #fff; }
+    .sidebar .nav-link { color: #cbd5e1; border-radius: 8px; margin-bottom: 6px; padding: 10px 14px; }
+    .sidebar .nav-link.active, .sidebar .nav-link:hover { background: #16a34a; color: #fff; font-weight: 600; }
+    .upload-overlay {
+      position: fixed; inset: 0; z-index: 2050;
+      background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(2px);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .upload-overlay.show { display: flex; }
+  </style>
+</head>
+<body>
+<div class="d-flex">
+  <!-- SIDEBAR ADMIN -->
+  <div class="sidebar p-3 d-flex flex-column justify-content-between">
+    <div>
+      <div class="mb-4 px-2">
+        <span class="badge bg-warning text-dark mb-1">ADMIN PANEL</span>
+        <div class="fw-bold fs-5">Kendali Mitra</div>
+        <div class="small text-light opacity-75">{{ user.email }}</div>
+      </div>
+      <nav class="nav flex-column">
+        <a class="nav-link {% if active_tab == 'users' %}active{% endif %}" href="/admin?tab=users">
+          <i class="bi bi-people me-2"></i> Daftar Email & Petugas
+        </a>
+        <a class="nav-link {% if active_tab == 'database' %}active{% endif %}" href="/admin?tab=database">
+          <i class="bi bi-database-gear me-2"></i> Edit Database Harian
+        </a>
+        <a class="nav-link {% if active_tab == 'settings' %}active{% endif %}" href="/admin?tab=settings">
+          <i class="bi bi-cloud-check me-2"></i> Pengaturan Drive
+        </a>
+        <hr class="border-secondary">
+        <a class="nav-link" href="/dashboard?tab=input">
+          <i class="bi bi-arrow-right-circle me-2"></i> Masuk Mode Input Saya
+        </a>
+      </nav>
+    </div>
+    <div>
+      <a href="/logout" class="btn btn-outline-light btn-sm w-100"><i class="bi bi-box-arrow-left me-1"></i> Keluar</a>
+    </div>
+  </div>
+
+  <!-- MAIN CONTENT ADMIN -->
+  <div class="flex-grow-1 p-4">
+    {% if request.query_params.get('msg') == 'saved' %}
+    <div class="alert alert-success py-2 small">Data berhasil disimpan ke database!</div>
+    {% elif request.query_params.get('msg') == 'deleted' %}
+    <div class="alert alert-warning py-2 small">Data berhasil dihapus dari database.</div>
+    {% elif request.query_params.get('msg') == 'self_error' %}
+    <div class="alert alert-danger py-2 small">Tidak dapat menghapus akun admin yang sedang digunakan.</div>
+    {% elif request.query_params.get('msg') == 'duplicate_email' %}
+    <div class="alert alert-danger py-2 small">Email tersebut sudah digunakan oleh user lain.</div>
+    {% elif request.query_params.get('msg') == 'imported' %}
+    <div class="alert alert-success py-2 small">
+      Import Excel selesai: <strong>{{ request.query_params.get('added', '0') }}</strong> ditambah,
+      <strong>{{ request.query_params.get('updated', '0') }}</strong> diperbarui,
+      <strong>{{ request.query_params.get('skipped', '0') }}</strong> dilewati.
+    </div>
+    {% elif request.query_params.get('msg') == 'import_error' %}
+    <div class="alert alert-danger py-2 small">
+      Gagal import Excel: {{ request.query_params.get('detail', 'Format file tidak valid.') }}
+    </div>
+    {% endif %}
+
+    <!-- ============================================================ -->
+    <!-- TAB 1: KELOLA DAFTAR EMAIL & PETUGAS                         -->
+    <!-- ============================================================ -->
+    {% if active_tab == 'users' %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Daftar Email Petugas & Admin</h4>
+        <span class="text-muted small">Tambah, edit, atau import Excel daftar email dan password yang diizinkan login ke aplikasi.</span>
+      </div>
+      <div class="d-flex gap-2">
+        <button class="btn btn-outline-success btn-sm fw-semibold" data-bs-toggle="modal" data-bs-target="#importExcelModal">
+          <i class="bi bi-file-earmark-excel me-1"></i> Import Excel
+        </button>
+        <button class="btn btn-success btn-sm fw-semibold" onclick="openUserModal()">
+          <i class="bi bi-person-plus me-1"></i> Tambah Email / Petugas
+        </button>
+      </div>
+    </div>
+
+    <div class="card shadow-sm border-0">
+      <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+          <thead class="table-light">
+            <tr>
+              <th>Nama Petugas & Identitas</th>
+              <th>Email Login</th>
+              <th>Role</th>
+              <th>Kabupaten/Kota</th>
+              <th>SLS Tugas</th>
+              <th>Progres (9–31 Des)</th>
+              <th class="text-end">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for u in all_users %}
+            <tr>
+              <td>
+                <div class="fw-semibold">{{ u.nama_petugas }}</div>
+                {% if u.nik or u.sobat_id %}
+                <div class="text-muted" style="font-size:11px;">
+                  {% if u.nik %}NIK: {{ u.nik }}{% endif %}{% if u.nik and u.sobat_id %} | {% endif %}{% if u.sobat_id %}SOBAT: {{ u.sobat_id }}{% endif %}
+                </div>
+                {% endif %}
+              </td>
+              <td>{{ u.email }}</td>
+              <td>
+                <span class="badge {% if u.role == 'admin' %}bg-dark{% else %}bg-success{% endif %}">{{ u.role|upper }}</span>
+              </td>
+              <td>{{ u.kabupaten_kota }}</td>
+              <td>
+                {% if u.sls_count > 0 %}
+                <span class="badge bg-info-subtle text-dark border">{{ u.sls_count }} SLS</span>
+                {% else %}
+                <span class="text-muted">-</span>
+                {% endif %}
+              </td>
+              <td>
+                Presensi: <strong>{{ u.stats.pct_presensi }}%</strong> |
+                Foto: <strong>{{ u.stats.pct_foto }}%</strong> |
+                File: <strong>{{ u.stats.pct_file }}%</strong>
+              </td>
+              <td class="text-end">
+                <button class="btn btn-sm btn-outline-primary"
+                  onclick='openUserModal({{ u | tojson }})'>
+                  <i class="bi bi-pencil"></i> Edit
+                </button>
+                <button class="btn btn-sm btn-outline-success"
+                  onclick="generateForUser({{ u.id }}, this)">
+                  <i class="bi bi-file-earmark-word"></i> .DOCX
+                </button>
+                <form method="POST" action="/admin/users/delete/{{ u.id }}" class="d-inline" onsubmit="return confirm('Hapus email ini beserta seluruh datanya?')">
+                  <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
+                </form>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Modal Tambah / Edit User -->
+    <div class="modal fade" id="userModal" tabindex="-1">
+      <div class="modal-dialog">
+        <form method="POST" action="/admin/users/save" class="modal-content">
+          <div class="modal-header">
+            <h6 class="modal-title fw-bold" id="userModalTitle">Tambah / Edit Email Petugas</h6>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body row g-3">
+            <input type="hidden" name="user_id" id="u_id">
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Email Login</label>
+              <input type="email" name="email" id="u_email" class="form-control" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Password <span class="text-muted fw-normal">(Kosongkan jika tetap)</span></label>
+              <input type="password" name="password" id="u_password" class="form-control" placeholder="Default: user">
+            </div>
+            <div class="col-md-8">
+              <label class="form-label small fw-semibold">Nama Lengkap Petugas</label>
+              <input type="text" name="nama_petugas" id="u_nama" class="form-control" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Role</label>
+              <select name="role" id="u_role" class="form-select">
+                <option value="petugas">Petugas</option>
+                <option value="admin">Admin</option>
+              </select>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">NIK</label>
+              <input type="text" name="nik" id="u_nik" class="form-control" placeholder="16 digit NIK">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">SOBAT ID</label>
+              <input type="text" name="sobat_id" id="u_sobat" class="form-control" placeholder="ID SOBAT">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Provinsi</label>
+              <input type="text" name="provinsi" id="u_prov" class="form-control" value="Jawa Timur" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Kabupaten / Kota</label>
+              <input type="text" name="kabupaten_kota" id="u_kab" class="form-control" required>
+            </div>
+            <div class="col-12">
+              <label class="form-label small fw-semibold">SLS yang Dikerjakan <span class="text-muted fw-normal">(kode 16 digit SubSLS, pisahkan dengan koma)</span></label>
+              <textarea name="sls_dikerjakan" id="u_sls" class="form-control form-control-sm" rows="3" placeholder="3519040010000700 (282), 3519050003001502 (192), ..."></textarea>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Waktu Pelaksanaan</label>
+              <input type="text" name="waktu_pelaksanaan" id="u_waktu" class="form-control" value="9 - 31 Desember 2026">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Tembusan</label>
+              <input type="text" name="tembusan" id="u_tembusan" class="form-control">
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="submit" class="btn btn-success fw-semibold">Simpan Data User</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- Modal Import Excel User -->
+    <div class="modal fade" id="importExcelModal" tabindex="-1">
+      <div class="modal-dialog">
+        <form id="formImportExcel" method="POST" action="/admin/users/import-excel" enctype="multipart/form-data" class="modal-content">
+          <div class="modal-header">
+            <h6 class="modal-title fw-bold"><i class="bi bi-file-earmark-excel text-success me-1"></i> Import User dari Excel</h6>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body">
+            <div class="alert alert-light border small mb-3">
+              <div class="fw-semibold mb-1">Format Kolom Excel / CSV (.xlsx / .xls / .csv):</div>
+              <ul class="mb-2 ps-3">
+                <li><strong>Wajib:</strong> <code>Email</code>, <code>Nama Lengkap</code> (atau <code>nama_petugas</code>)</li>
+                <li><strong>Opsional:</strong> <code>NIK</code>, <code>SOBAT ID</code>, <code>SLS yang dikerjakan</code>, <code>Password</code>, <code>Role</code> (<code>admin</code>/<code>petugas</code>), <code>Alamat Provinsi</code>, <code>Alamat Kab/Kota</code>, <code>Waktu Pelaksanaan</code>, <code>Tembusan</code></li>
+              </ul>
+              <div class="text-muted mb-2">
+                Mendukung langsung format master petugas BPS. Email baru otomatis diberi password <code>user</code> jika kolom password kosong.
+              </div>
+              <a href="/admin/users/template-excel" class="btn btn-sm btn-outline-primary fw-semibold">
+                <i class="bi bi-download me-1"></i> Download Template Excel (.xlsx)
+              </a>
+            </div>
+            <div class="mb-2">
+              <label class="form-label small fw-semibold">Pilih File Excel / CSV</label>
+              <input type="file" name="excel_file" class="form-control" accept=".xlsx,.xls,.csv" required>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+            <button type="submit" class="btn btn-success btn-sm fw-semibold">
+              <i class="bi bi-upload me-1"></i> Upload & Import
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- TAB 2: EDIT DATABASE HARIAN (SEMUA PETUGAS)                  -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'database' %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Edit Database Administrasi Harian</h4>
+        <span class="text-muted small">Tambah, koreksi, atau hapus data harian petugas langsung di database.</span>
+      </div>
+      <div class="d-flex gap-2">
+        <select class="form-select form-select-sm" onchange="window.location.href='/admin?tab=database' + (this.value ? '&filter_user_id=' + this.value : '')">
+          <option value="">-- Semua Petugas --</option>
+          {% for u in all_users %}
+          <option value="{{ u.id }}" {% if filter_user_id == u.id %}selected{% endif %}>{{ u.nama_petugas }}</option>
+          {% endfor %}
+        </select>
+        <button class="btn btn-success btn-sm fw-semibold text-nowrap" onclick="openDailyModal()">
+          <i class="bi bi-plus-circle me-1"></i> Tambah Entri Manual
+        </button>
+      </div>
+    </div>
+
+    <div class="card shadow-sm border-0">
+      <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+          <thead class="table-light">
+            <tr>
+              <th>Tanggal</th>
+              <th>Petugas</th>
+              <th>Presensi</th>
+              <th>Foto Drive</th>
+              <th>File Matching (U / K / I)</th>
+              <th class="text-end">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for d in daily_rows %}
+            <tr>
+              <td class="fw-semibold">{{ d.report_date }}</td>
+              <td>{{ d.nama_petugas }}<div class="text-muted" style="font-size:11px;">{{ d.email }}</div></td>
+              <td>
+                {% if d.presensi_status %}
+                  <span class="badge bg-success">{{ d.presensi_status }}</span> ({{ d.presensi_jam or '-' }})
+                {% else %}
+                  <span class="badge bg-secondary">Kosong</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if d.foto_drive_url %}
+                  <a href="{{ d.foto_drive_url }}" target="_blank">Link Foto</a>
+                {% elif d.foto_local_path %}
+                  <span class="text-success">Ada (Lokal)</span>
+                {% else %}-{% endif %}
+              </td>
+              <td>
+                {% for cat_key, cat_label in [('usaha', 'Usaha'), ('keluarga', 'Keluarga'), ('individu', 'Individu')] %}
+                  {% set has_cat = d[cat_key ~ '_json'] or d[cat_key ~ '_drive_url'] %}
+                  {% set src = d[cat_key ~ '_source'] %}
+                  {% set needs_conf = d[cat_key ~ '_needs_confirm'] %}
+                  <div class="d-inline-flex align-items-center gap-1 me-1 mb-1">
+                    <span class="badge {% if has_cat %}{% if needs_conf %}bg-warning text-dark{% else %}bg-success{% endif %}{% else %}bg-light text-dark border{% endif %}">
+                      {{ cat_label }}{% if src %} ({{ src|upper }}){% endif %}{% if needs_conf %} • Belum Lengkap{% endif %}
+                    </span>
+                    {% if needs_conf %}
+                    <button type="button" class="btn btn-outline-warning btn-sm py-0 px-1" style="font-size: 10px;" title="Konfirmasi Isian" onclick="adminConfirmExcel({{ d.user_id }}, '{{ d.report_date }}', '{{ cat_key }}', 1)">
+                      Konfirmasi
+                    </button>
+                    {% endif %}
+                  </div>
+                {% endfor %}
+              </td>
+              <td class="text-end">
+                <button class="btn btn-sm btn-outline-primary" onclick='openDailyModal({{ d | tojson }})'>
+                  <i class="bi bi-pencil"></i> Edit
+                </button>
+                <form method="POST" action="/admin/daily/delete/{{ d.id }}" class="d-inline" onsubmit="return confirm('Hapus data tanggal {{ d.report_date }} ini?')">
+                  <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
+                </form>
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="text-center text-muted py-4">Belum ada data tersimpan di database.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- Modal Tambah / Edit Entri Database Harian -->
+    <div class="modal fade" id="dailyModal" tabindex="-1">
+      <div class="modal-dialog modal-lg">
+        <form method="POST" action="/admin/daily/save" class="modal-content">
+          <div class="modal-header">
+            <h6 class="modal-title fw-bold">Tambah / Edit Data Administrasi Harian</h6>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body row g-3">
+            <input type="hidden" name="daily_id" id="d_id">
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Petugas</label>
+              <select name="target_user_id" id="d_user_id" class="form-select" required>
+                {% for u in all_users %}
+                <option value="{{ u.id }}">{{ u.nama_petugas }} ({{ u.email }})</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Tanggal Laporan</label>
+              <input type="date" name="report_date" id="d_date" class="form-control" min="2026-12-09" max="2026-12-31" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Status Presensi</label>
+              <select name="presensi_status" id="d_presensi" class="form-select">
+                <option value="">-- Belum Presensi --</option>
+                <option value="Hadir">Hadir</option>
+                <option value="Tugas Luar">Tugas Luar</option>
+                <option value="Izin / Sakit">Izin / Sakit</option>
+              </select>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Jam Presensi</label>
+              <input type="text" name="presensi_jam" id="d_jam" class="form-control" placeholder="08:00:00">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Catatan Presensi</label>
+              <input type="text" name="presensi_catatan" id="d_catatan" class="form-control">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Link Drive Foto</label>
+              <input type="url" name="foto_drive_url" id="d_foto_url" class="form-control" placeholder="https://drive.google.com/...">
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Keterangan Foto</label>
+              <input type="text" name="foto_caption" id="d_foto_cap" class="form-control">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Link Drive File Usaha</label>
+              <input type="url" name="usaha_drive_url" id="d_usaha_url" class="form-control">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Link Drive File Keluarga</label>
+              <input type="url" name="keluarga_drive_url" id="d_keluarga_url" class="form-control">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label small fw-semibold">Link Drive File Individu</label>
+              <input type="url" name="individu_drive_url" id="d_individu_url" class="form-control">
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button type="submit" class="btn btn-success fw-semibold">Simpan Perubahan Database</button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- TAB 3: PENGATURAN GOOGLE DRIVE                               -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'settings' %}
+    <h4 class="fw-bold mb-3">Konfigurasi Global Google Drive</h4>
+    <div class="card shadow-sm border-0" style="max-width: 680px;">
+      <div class="card-body">
+        <form method="POST" action="/admin/settings/save">
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">Link Folder Google Drive Utama (Public)</label>
+            <input type="url" name="drive_folder_url" class="form-control" value="{{ drive_folder_url }}" required>
+          </div>
+          <div class="mb-3">
+            <label class="form-label small fw-semibold">URL Web App Google Apps Script</label>
+            <input type="url" name="gas_url" class="form-control" value="{{ gas_url }}" required>
+          </div>
+          <button type="submit" class="btn btn-success fw-semibold">Simpan Pengaturan Drive</button>
+        </form>
+      </div>
+    </div>
+    {% endif %}
+  </div>
+</div>
+
+<!-- POPUP PROGRESS UPLOAD -->
+<div id="uploadProgressOverlay" class="upload-overlay" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+  <div class="card shadow-lg border-0" style="max-width: 430px; width: 100%; border-radius: 14px;">
+    <div class="card-body p-4">
+      <div class="d-flex align-items-center gap-3 mb-3">
+        <div id="uploadModalIcon">
+          <div class="spinner-border text-success" role="status" style="width: 1.75rem; height: 1.75rem;"></div>
+        </div>
+        <div class="flex-grow-1 overflow-hidden">
+          <h6 class="fw-bold mb-0" id="uploadModalTitle">Mengupload File...</h6>
+          <div class="text-muted small text-truncate" id="uploadModalFileInfo">Menyiapkan file...</div>
+        </div>
+        <span class="badge bg-success-subtle text-success fw-bold fs-6" id="uploadModalPercent">0%</span>
+      </div>
+
+      <div class="progress mb-2" style="height: 12px; border-radius: 999px;">
+        <div id="uploadProgressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-success" role="progressbar" style="width: 0%;"></div>
+      </div>
+
+      <div class="small text-muted" id="uploadModalStatus">Menghubungkan ke server...</div>
+
+      <div class="text-end mt-3 d-none" id="uploadModalActions">
+        <button type="button" id="uploadModalCloseBtn" class="btn btn-sm btn-success fw-semibold px-3">OK</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+const userModalEl = document.getElementById('userModal');
+const dailyModalEl = document.getElementById('dailyModal');
+const importExcelModalEl = document.getElementById('importExcelModal');
+const userModal = userModalEl ? new bootstrap.Modal(userModalEl) : null;
+const dailyModal = dailyModalEl ? new bootstrap.Modal(dailyModalEl) : null;
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+}
+
+const uploadPopup = {
+  overlay: document.getElementById('uploadProgressOverlay'),
+  icon: document.getElementById('uploadModalIcon'),
+  title: document.getElementById('uploadModalTitle'),
+  fileInfo: document.getElementById('uploadModalFileInfo'),
+  percent: document.getElementById('uploadModalPercent'),
+  bar: document.getElementById('uploadProgressBar'),
+  status: document.getElementById('uploadModalStatus'),
+  actions: document.getElementById('uploadModalActions'),
+  closeBtn: document.getElementById('uploadModalCloseBtn'),
+  onClose: null,
+
+  open(title, fileInfo) {
+    this.onClose = null;
+    this.title.textContent = title;
+    this.fileInfo.textContent = fileInfo || '';
+    this.icon.innerHTML = '<div class="spinner-border text-success" role="status" style="width: 1.75rem; height: 1.75rem;"></div>';
+    this.percent.className = 'badge bg-success-subtle text-success fw-bold fs-6';
+    this.percent.textContent = '0%';
+    this.bar.className = 'progress-bar progress-bar-striped progress-bar-animated bg-success';
+    this.bar.style.width = '0%';
+    this.status.className = 'small text-muted';
+    this.status.textContent = 'Memulai proses upload...';
+    this.actions.classList.add('d-none');
+    this.overlay.classList.add('show');
+  },
+
+  setProgress(pct, statusText) {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    this.percent.textContent = clamped + '%';
+    this.bar.style.width = clamped + '%';
+    if (statusText) this.status.textContent = statusText;
+  },
+
+  setSuccess(message, onDone) {
+    this.icon.innerHTML = '<i class="bi bi-check-circle-fill text-success fs-3"></i>';
+    this.percent.className = 'badge bg-success text-white fw-bold fs-6';
+    this.percent.textContent = '100%';
+    this.bar.className = 'progress-bar bg-success';
+    this.bar.style.width = '100%';
+    this.status.className = 'small text-success fw-semibold';
+    this.status.textContent = message || 'Upload berhasil!';
+    this.closeBtn.className = 'btn btn-sm btn-success fw-semibold px-3';
+    this.closeBtn.textContent = 'Selesai';
+    this.actions.classList.remove('d-none');
+    this.onClose = onDone || (() => this.close());
+  },
+
+  setError(message) {
+    this.icon.innerHTML = '<i class="bi bi-x-circle-fill text-danger fs-3"></i>';
+    this.percent.className = 'badge bg-danger text-white fw-bold fs-6';
+    this.percent.textContent = 'Gagal';
+    this.bar.className = 'progress-bar bg-danger';
+    this.bar.style.width = '100%';
+    this.status.className = 'small text-danger fw-semibold';
+    this.status.textContent = message || 'Terjadi kesalahan saat upload.';
+    this.closeBtn.className = 'btn btn-sm btn-danger fw-semibold px-3';
+    this.closeBtn.textContent = 'Tutup';
+    this.actions.classList.remove('d-none');
+    this.onClose = () => this.close();
+  },
+
+  close() {
+    this.overlay.classList.remove('show');
+  }
+};
+
+uploadPopup.closeBtn.addEventListener('click', () => {
+  if (typeof uploadPopup.onClose === 'function') uploadPopup.onClose();
+  else uploadPopup.close();
+});
+
+const formImportExcel = document.getElementById('formImportExcel');
+if (formImportExcel) {
+  formImportExcel.addEventListener('submit', (ev) => {
+    ev.preventDefault();
+    if (!formImportExcel.checkValidity()) { formImportExcel.reportValidity(); return; }
+    const fileInput = formImportExcel.querySelector('input[type="file"]');
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    const fileInfo = file ? `${file.name} (${formatBytes(file.size)})` : 'File Excel';
+
+    if (importExcelModalEl) {
+      const inst = bootstrap.Modal.getInstance(importExcelModalEl);
+      if (inst) inst.hide();
+    }
+
+    uploadPopup.open('Mengimport User dari Excel', fileInfo);
+    const fd = new FormData(formImportExcel);
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', formImportExcel.action, true);
+    xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) {
+        const pct = Math.round((e.loaded / e.total) * 100);
+        if (pct < 100) {
+          uploadPopup.setProgress(pct, `Mengirim file Excel... ${formatBytes(e.loaded)} / ${formatBytes(e.total)}`);
+        } else {
+          uploadPopup.setProgress(100, 'File terkirim. Memproses & menyimpan data user ke database...');
+        }
+      }
+    };
+
+    xhr.upload.onload = () => {
+      uploadPopup.setProgress(100, 'File terkirim. Memproses & menyimpan data user ke database...');
+    };
+
+    xhr.onload = () => {
+      let data = {};
+      try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+      if (xhr.status >= 200 && xhr.status < 300 && data.status === 'success') {
+        uploadPopup.setSuccess(data.message || 'Import Excel selesai!', () => {
+          window.location.href = data.redirect_url || '/admin?tab=users';
+        });
+      } else {
+        uploadPopup.setError(data.message || data.detail || `Import gagal (HTTP ${xhr.status}).`);
+      }
+    };
+
+    xhr.onerror = () => {
+      uploadPopup.setError('Koneksi ke server terputus saat mengupload file Excel.');
+    };
+
+    xhr.send(fd);
+  });
+}
+
+function openUserModal(u = null) {
+  if (!userModal) return;
+  document.getElementById('u_id').value = u ? u.id : '';
+  document.getElementById('u_email').value = u ? u.email : '';
+  document.getElementById('u_password').value = '';
+  document.getElementById('u_role').value = u ? u.role : 'petugas';
+  document.getElementById('u_nama').value = u ? u.nama_petugas : '';
+  document.getElementById('u_nik').value = u ? (u.nik || '') : '';
+  document.getElementById('u_sobat').value = u ? (u.sobat_id || '') : '';
+  document.getElementById('u_sls').value = u ? (u.sls_dikerjakan || '') : '';
+  document.getElementById('u_prov').value = u ? u.provinsi : 'Jawa Timur';
+  document.getElementById('u_kab').value = u ? u.kabupaten_kota : '';
+  document.getElementById('u_waktu').value = u ? u.waktu_pelaksanaan : '9 - 31 Desember 2026';
+  document.getElementById('u_tembusan').value = u ? (u.tembusan || '') : '';
+  userModal.show();
+}
+
+function openDailyModal(d = null) {
+  if (!dailyModal) return;
+  document.getElementById('d_id').value = d ? d.id : '';
+  if (d) document.getElementById('d_user_id').value = d.user_id;
+  document.getElementById('d_date').value = d ? d.report_date : '2026-12-09';
+  document.getElementById('d_presensi').value = d ? (d.presensi_status || '') : 'Hadir';
+  document.getElementById('d_jam').value = d ? (d.presensi_jam || '') : '08:00:00';
+  document.getElementById('d_catatan').value = d ? (d.presensi_catatan || '') : '';
+  document.getElementById('d_foto_url').value = d ? (d.foto_drive_url || '') : '';
+  document.getElementById('d_foto_cap').value = d ? (d.foto_caption || '') : '';
+  document.getElementById('d_usaha_url').value = d ? (d.usaha_drive_url || '') : '';
+  document.getElementById('d_keluarga_url').value = d ? (d.keluarga_drive_url || '') : '';
+  document.getElementById('d_individu_url').value = d ? (d.individu_drive_url || '') : '';
+  dailyModal.show();
+}
+
+async function adminConfirmExcel(targetUserId, reportDate, category, confirmed) {
+  if (!confirm(`Konfirmasi isian Excel ${category.toUpperCase()} tanggal ${reportDate}?`)) return;
+  const fd = new FormData();
+  fd.append('target_user_id', String(targetUserId));
+  fd.append('report_date', reportDate);
+  fd.append('category', category);
+  fd.append('confirmed', String(confirmed));
+  const res = await fetch('/api/confirm-excel', { method: 'POST', body: fd });
+  const data = await res.json();
+  alert(data.message || data.detail || 'Selesai');
+  if (res.ok) window.location.reload();
+}
+
+async function generateForUser(userId, btn) {
+  btn.disabled = true;
+  const fd = new FormData();
+  fd.append('mode_tabel', 'detail');
+  fd.append('push_drive', 'true');
+  fd.append('target_user_id', userId);
+  const res = await fetch('/api/generate-docx', { method: 'POST', body: fd });
+  const data = await res.json();
+  btn.disabled = false;
+  if (data.status === 'success') {
+    window.open(data.download_url, '_blank');
+  }
+}
+</script>
+</body>
+</html>

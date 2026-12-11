@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# Database & file upload/hasil generate (jangan dipush ke GitHub)
+*.db
+*.db-shm
+*.db-wal
+data/
+uploads/
+generated/
+
+# Environment & log
+.env
+*.log
+.DS_Store
+Thumbs.db

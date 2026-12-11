@@ -1,0 +1,1932 @@
+import io
+import os
+import re
+import hmac
+import json
+import base64
+import shutil
+import hashlib
+import secrets
+import sqlite3
+from urllib.parse import quote_plus
+from datetime import datetime, date, timedelta
+from typing import List, Optional
+
+import pandas as pd
+import requests
+from PIL import Image
+from pypdf import PdfReader
+from docx import Document
+from docx.shared import Inches, Pt
+
+from fastapi import FastAPI, Request, Form, UploadFile, File, HTTPException, Cookie
+from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, RedirectResponse, Response
+from fastapi.templating import Jinja2Templates
+
+app = FastAPI(title="Kendali Mitra — Matching PES SE2026")
+templates = Jinja2Templates(directory="templates")
+
+DATA_DIR = os.getenv("DATA_DIR", ".")
+UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(DATA_DIR, "uploads"))
+GENERATED_DIR = os.getenv("GENERATED_DIR", os.path.join(DATA_DIR, "generated"))
+DB_PATH = os.getenv("DB_PATH", os.path.join(DATA_DIR, "laporan_pes.db"))
+TEMPLATE_DOCX = os.getenv("TEMPLATE_DOCX", "template_laporan.docx")
+
+if os.path.dirname(DB_PATH):
+    os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(GENERATED_DIR, exist_ok=True)
+
+DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbyRxVg_mq0pZjXTHIeaLR2o28nSf4jGGkIYVIQskZf7ujbRwZDcbZ2PIEj8T5Widiz6/exec"
+DEFAULT_DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/1jFE5PPJfP8F4jbm1xIbmSMsMjTxFVRbG"
+
+
+def hash_password(password: str) -> str:
+    return hashlib.sha256(password.strip().encode("utf-8")).hexdigest()
+
+
+def verify_password(plain_password: str, stored_hash: str) -> bool:
+    return hmac.compare_digest(hash_password(plain_password), stored_hash or "")
+
+
+# ==========================================
+# 1. INISIALISASI DATABASE SQLITE
+# ==========================================
+def init_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    c = conn.cursor()
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS users (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            email TEXT UNIQUE NOT NULL,
+            password_hash TEXT NOT NULL,
+            nama_petugas TEXT NOT NULL,
+            nik TEXT DEFAULT '',
+            sobat_id TEXT DEFAULT '',
+            sls_dikerjakan TEXT DEFAULT '',
+            role TEXT DEFAULT 'petugas',
+            provinsi TEXT DEFAULT 'Jawa Timur',
+            kabupaten_kota TEXT DEFAULT 'Madiun',
+            waktu_pelaksanaan TEXT DEFAULT '9 - 31 Desember 2026',
+            tembusan TEXT DEFAULT 'Kepala BPS Kabupaten/Kota'
+        )
+    """)
+
+    # Migrasi otomatis jika tabel users lama belum punya kolom password_hash / nik / sobat_id / sls_dikerjakan
+    cols = [row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()]
+    if "password_hash" not in cols:
+        c.execute("ALTER TABLE users ADD COLUMN password_hash TEXT DEFAULT ''")
+        c.execute("UPDATE users SET password_hash = ? WHERE role = 'admin'", (hash_password("admin"),))
+        c.execute("UPDATE users SET password_hash = ? WHERE role != 'admin'", (hash_password("user"),))
+    for ucol in ("nik", "sobat_id", "sls_dikerjakan"):
+        if ucol not in cols:
+            c.execute(f"ALTER TABLE users ADD COLUMN {ucol} TEXT DEFAULT ''")
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS app_settings (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )
+    """)
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS daily_admin (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            report_date TEXT NOT NULL,
+            presensi_status TEXT,
+            presensi_jam TEXT,
+            presensi_catatan TEXT,
+            foto_local_path TEXT,
+            foto_drive_url TEXT,
+            foto_caption TEXT,
+            usaha_json TEXT,
+            usaha_drive_url TEXT,
+            usaha_source TEXT,
+            usaha_excel_confirmed INTEGER DEFAULT 0,
+            individu_json TEXT,
+            individu_drive_url TEXT,
+            individu_source TEXT,
+            individu_excel_confirmed INTEGER DEFAULT 0,
+            keluarga_json TEXT,
+            keluarga_drive_url TEXT,
+            keluarga_source TEXT,
+            keluarga_excel_confirmed INTEGER DEFAULT 0,
+            issues_json TEXT,
+            updated_at TEXT,
+            UNIQUE(user_id, report_date)
+        )
+    """)
+
+    # Migrasi otomatis kolom sumber file (pdf/excel) & konfirmasi isian Excel pada daily_admin
+    daily_cols = [row[1] for row in c.execute("PRAGMA table_info(daily_admin)").fetchall()]
+    for col_name, col_def in [
+        ("usaha_source", "TEXT"),
+        ("individu_source", "TEXT"),
+        ("keluarga_source", "TEXT"),
+        ("usaha_excel_confirmed", "INTEGER DEFAULT 0"),
+        ("individu_excel_confirmed", "INTEGER DEFAULT 0"),
+        ("keluarga_excel_confirmed", "INTEGER DEFAULT 0"),
+    ]:
+        if col_name not in daily_cols:
+            c.execute(f"ALTER TABLE daily_admin ADD COLUMN {col_name} {col_def}")
+
+    # Backfill label sumber untuk data lama yang sudah terupload sebelum migrasi
+    for cat in ("usaha", "individu", "keluarga"):
+        rows_missing = c.execute(
+            f"SELECT id, {cat}_json FROM daily_admin WHERE {cat}_json IS NOT NULL AND {cat}_json != '' AND ({cat}_source IS NULL OR {cat}_source = '')"
+        ).fetchall()
+        for rid, raw_json in rows_missing:
+            inferred = "excel" if '"source_format": "operator"' in (raw_json or "") else "pdf"
+            c.execute(f"UPDATE daily_admin SET {cat}_source = ? WHERE id = ?", (inferred, rid))
+
+    # Seed akun default (Admin & User biasa) jika tabel users kosong
+    if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
+        c.executemany("""
+            INSERT INTO users (email, password_hash, nama_petugas, role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, [
+            ("admin@gmail.com", hash_password("admin"), "Administrator", "admin", "Jawa Timur", "Surabaya", "9 - 31 Desember 2026", "Kepala BPS Provinsi Jawa Timur"),
+            ("user@gmail.com", hash_password("user"), "User Petugas", "petugas", "Jawa Timur", "Madiun", "9 - 31 Desember 2026", "Kepala BPS Kabupaten Madiun")
+        ])
+
+    c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('gas_url', ?)", (DEFAULT_GAS_URL,))
+    c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('drive_folder_url', ?)", (DEFAULT_DRIVE_FOLDER_URL,))
+    c.execute("INSERT OR IGNORE INTO app_settings (key, value) VALUES ('session_secret', ?)", (secrets.token_hex(32),))
+    conn.commit()
+    conn.close()
+
+init_db()
+
+
+def get_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def get_setting(key: str) -> str:
+    conn = get_db()
+    row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+    conn.close()
+    return row["value"] if row else ""
+
+
+def get_session_secret() -> str:
+    secret = get_setting("session_secret")
+    if not secret:
+        secret = secrets.token_hex(32)
+        conn = get_db()
+        conn.execute("INSERT OR REPLACE INTO app_settings (key, value) VALUES ('session_secret', ?)", (secret,))
+        conn.commit()
+        conn.close()
+    return secret
+
+
+def create_session_token(email: str) -> str:
+    email_clean = email.strip().lower()
+    payload = base64.urlsafe_b64encode(email_clean.encode("utf-8")).decode("ascii")
+    sig = hmac.new(get_session_secret().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+    return f"{payload}.{sig}"
+
+
+def verify_session_token(token: Optional[str]) -> Optional[str]:
+    if not token or "." not in token:
+        return None
+    try:
+        payload, sig = token.rsplit(".", 1)
+        expected_sig = hmac.new(get_session_secret().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(sig, expected_sig):
+            return None
+        return base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8")
+    except Exception:
+        return None
+
+
+def get_user_by_email(email: Optional[str]):
+    if not email:
+        return None
+    conn = get_db()
+    user = conn.execute("SELECT * FROM users WHERE LOWER(email) = LOWER(?)", (email.strip(),)).fetchone()
+    conn.close()
+    return dict(user) if user else None
+
+
+def get_current_user(session_token: Optional[str]):
+    email = verify_session_token(session_token)
+    if not email:
+        return None
+    return get_user_by_email(email)
+
+
+# ==========================================
+# 2. KOMPRESI FOTO & PUSH KE GOOGLE DRIVE
+# ==========================================
+def compress_image(input_path: str, output_path: str, max_width: int = 1200, quality: int = 75):
+    with Image.open(input_path) as img:
+        if img.mode in ("RGBA", "P"):
+            img = img.convert("RGB")
+        if img.width > max_width:
+            ratio = max_width / float(img.width)
+            new_height = int(float(img.height) * ratio)
+            img = img.resize((max_width, new_height), Image.Resampling.LANCZOS)
+        img.save(output_path, "JPEG", optimize=True, quality=quality)
+
+
+def push_file_to_drive(filepath: str, filename: str, mime_type: str, subfolder: str) -> str:
+    gas_url = get_setting("gas_url")
+    if not gas_url or "GANTI_DENGAN" in gas_url:
+        return ""
+    try:
+        with open(filepath, "rb") as f:
+            b64_content = base64.b64encode(f.read()).decode("utf-8")
+        res = requests.post(gas_url, json={
+            "filename": filename,
+            "mime_type": mime_type,
+            "subfolder": subfolder,
+            "file_base64": b64_content
+        }, timeout=45)
+        data = res.json()
+        if data.get("status") == "success":
+            return data.get("file_url", "")
+    except Exception as e:
+        print("Drive upload error:", e)
+    return ""
+
+
+def _detect_category_from_text(*texts: str) -> str:
+    combined = " ".join(str(t or "") for t in texts).lower()
+    if "usaha" in combined:
+        return "usaha"
+    if "individu" in combined:
+        return "individu"
+    if "keluarga" in combined:
+        return "keluarga"
+    return ""
+
+
+def _safe_int(val) -> int:
+    if val is None or pd.isna(val):
+        return 0
+    try:
+        return int(float(val))
+    except Exception:
+        return 0
+
+
+def _fmt_pct(val) -> str:
+    if val is None or pd.isna(val):
+        return "0%"
+    s = str(val).strip()
+    if not s or s.lower() == "nan":
+        return "0%"
+    return s if s.endswith("%") else f"{s}%"
+
+
+def _parse_json_rows(raw_json: Optional[str]) -> list[dict]:
+    if not raw_json:
+        return []
+    try:
+        items = json.loads(raw_json)
+        return items if isinstance(items, list) else []
+    except Exception:
+        return []
+
+
+def extract_sls_codes(sls_text: Optional[str]) -> list[str]:
+    """Ekstrak daftar kode 16 digit SubSLS unik (urutan terjaga) dari kolom SLS yang dikerjakan."""
+    seen = set()
+    codes = []
+    for code in re.findall(r"\b\d{16}\b", str(sls_text or "")):
+        if code not in seen:
+            seen.add(code)
+            codes.append(code)
+    return codes
+
+
+def extract_row_sls_code(wilayah: Optional[str]) -> str:
+    m = re.search(r"\d{16}", str(wilayah or ""))
+    return m.group(0) if m else ""
+
+
+def filter_rows_for_user(rows: list[dict], user: dict) -> tuple[list[dict], int]:
+    """Saring baris hasil upload agar hanya SLS yang dikerjakan oleh user yang masuk ke database."""
+    allowed_codes = extract_sls_codes(user.get("sls_dikerjakan"))
+    if not allowed_codes:
+        return rows, 0
+
+    allowed_set = set(allowed_codes)
+    # Cek apakah ini format Rekap Operator (12 kolom, tidak punya kode 16 digit SubSLS)
+    if rows and all(r.get("source_format") == "operator" for r in rows):
+        user_name_norm = re.sub(r"\s+", " ", (user.get("nama_petugas") or "").strip().lower())
+        matched = [
+            r for r in rows
+            if user_name_norm and (
+                user_name_norm in re.sub(r"\s+", " ", (r.get("operator") or "").strip().lower())
+                or re.sub(r"\s+", " ", (r.get("operator") or "").strip().lower()) in user_name_norm
+            )
+        ]
+        return matched, len(rows) - len(matched)
+
+    filtered = [r for r in rows if extract_row_sls_code(r.get("wilayah")) in allowed_set]
+    return filtered, len(rows) - len(filtered)
+
+
+def is_matching_rows_incomplete(rows: list[dict]) -> bool:
+    """True jika hasil konversi PDF/Excel belum melengkapi seluruh kolom tabel Lampiran 3."""
+    if not rows:
+        return True
+    required_pct_keys = (
+        "match_pct", "mungkin_pct", "pes_pct", "se_pct",
+        "belum_pct", "app_pct", "rej_pct", "selesai_pct", "belum_subsls_pct"
+    )
+    for r in rows:
+        if r.get("source_format") == "operator":
+            return True
+        if not str(r.get("wilayah") or "").strip():
+            return True
+        for k in required_pct_keys:
+            v = str(r.get(k) or "").strip()
+            if not v or v == "-":
+                return True
+    return False
+
+
+# ==========================================
+# 3. PARSER FILE MATCHING (EXCEL & PDF)
+# ==========================================
+def parse_matching_file(filepath: str) -> tuple[str, list[dict]]:
+    ext = os.path.splitext(filepath)[1].lower()
+    filename = os.path.basename(filepath)
+    records = []
+    category = ""
+
+    if ext in [".xlsx", ".xls"]:
+        with pd.ExcelFile(filepath) as xl:
+            sheet_names = list(xl.sheet_names)
+            sheet_to_use = "Data" if "Data" in sheet_names else sheet_names[0]
+            df = xl.parse(sheet_name=sheet_to_use)
+        cols_norm = [str(c).strip().lower() for c in df.columns]
+
+        # Format 1: Rekap Progress per Operator (12 kolom: No, Operator, Kabupaten, ..., Target SLS, Target Muatan, ...)
+        if "operator" in cols_norm and ("target muatan" in cols_norm or "target sls" in cols_norm):
+            category = _detect_category_from_text(filename, " ".join(sheet_names))
+            if not category:
+                raise ValueError(
+                    "Kategori (Usaha/Individu/Keluarga) tidak ditemukan pada nama file Excel Rekap Operator. "
+                    "Pastikan nama file mengandung kata 'usaha', 'individu', atau 'keluarga'."
+                )
+
+            col_idx = {str(c).strip().lower(): c for c in df.columns}
+            for _, row in df.iterrows():
+                op_name = str(row.get(col_idx["operator"], "") or "").strip()
+                if not op_name or op_name.lower() == "nan":
+                    continue
+                kab = str(row.get(col_idx.get("kabupaten", ""), "") or "").strip()
+                if kab.lower() == "nan":
+                    kab = ""
+                email_sobat = str(row.get(col_idx.get("email sobat", ""), "") or "").strip()
+                if email_sobat.lower() == "nan":
+                    email_sobat = ""
+
+                t_sls = _safe_int(row.get(col_idx.get("target sls", "")))
+                t_muatan = _safe_int(row.get(col_idx.get("target muatan", "")))
+                s_sls = _safe_int(row.get(col_idx.get("selesai sls", "")))
+                s_muatan = _safe_int(row.get(col_idx.get("selesai muatan", "")))
+                b_sls = _safe_int(row.get(col_idx.get("belum selesai sls", "")))
+                b_muatan = _safe_int(row.get(col_idx.get("belum selesai muatan", "")))
+                pct_s_sls = _fmt_pct(row.get(col_idx.get("% selesai sls", "")))
+                pct_s_muatan = _fmt_pct(row.get(col_idx.get("% selesai muatan", "")))
+                pct_b_sls = f"{round(b_sls / t_sls * 100, 2)}%" if t_sls else "0%"
+                pct_b_muatan = f"{round(b_muatan / t_muatan * 100, 2)}%" if t_muatan else "0%"
+
+                records.append({
+                    "source_format": "operator",
+                    "operator": op_name,
+                    "kabupaten": kab,
+                    "email_sobat": email_sobat,
+                    "wilayah": f"{op_name} ({kab})" if kab else op_name,
+                    "target": t_muatan,
+                    "selesai_muatan_qty": s_muatan,
+                    "selesai_muatan_pct": pct_s_muatan,
+                    "match_qty": 0, "match_pct": "-",
+                    "mungkin_qty": 0, "mungkin_pct": "-",
+                    "pes_qty": 0, "pes_pct": "-",
+                    "se_qty": 0, "se_pct": "-",
+                    "belum_qty": b_muatan, "belum_pct": pct_b_muatan,
+                    "app_qty": 0, "app_pct": "-",
+                    "rej_qty": 0, "rej_pct": "-",
+                    "target_subsls": t_sls,
+                    "selesai_qty": s_sls, "selesai_pct": pct_s_sls,
+                    "belum_subsls_qty": b_sls, "belum_subsls_pct": pct_b_sls,
+                })
+        else:
+            # Format 2: Laporan Matching Clerical per SubSLS (21 kolom, atau 22 kolom jika ada kolom 'Operator' di depan)
+            offset = 1 if (len(cols_norm) >= 22 and cols_norm[0] == "operator") else 0
+            target_col = str(df.columns[offset + 1]) if len(df.columns) > offset + 1 else ""
+            category = _detect_category_from_text(target_col, " ".join(str(c) for c in df.columns), filename, " ".join(sheet_names))
+            if not category:
+                raise ValueError(f"Kategori tidak dikenali pada kolom Excel: {target_col or (df.columns[1] if len(df.columns) > 1 else '')}")
+
+            for _, row in df.iterrows():
+                vals = list(row.values)
+                if len(vals) < offset + 21 or pd.isna(vals[offset]):
+                    continue
+                wilayah_val = str(vals[offset]).strip()
+                if not wilayah_val or wilayah_val.lower() == "nan":
+                    continue
+                rec = {
+                    "wilayah": wilayah_val,
+                    "target": _safe_int(vals[offset + 1]),
+                    "match_qty": _safe_int(vals[offset + 2]), "match_pct": _fmt_pct(vals[offset + 3]),
+                    "mungkin_qty": _safe_int(vals[offset + 4]), "mungkin_pct": _fmt_pct(vals[offset + 5]),
+                    "pes_qty": _safe_int(vals[offset + 6]), "pes_pct": _fmt_pct(vals[offset + 7]),
+                    "se_qty": _safe_int(vals[offset + 8]), "se_pct": _fmt_pct(vals[offset + 9]),
+                    "belum_qty": _safe_int(vals[offset + 10]), "belum_pct": _fmt_pct(vals[offset + 11]),
+                    "app_qty": _safe_int(vals[offset + 12]), "app_pct": _fmt_pct(vals[offset + 13]),
+                    "rej_qty": _safe_int(vals[offset + 14]), "rej_pct": _fmt_pct(vals[offset + 15]),
+                    "target_subsls": _safe_int(vals[offset + 16]),
+                    "selesai_qty": _safe_int(vals[offset + 17]), "selesai_pct": _fmt_pct(vals[offset + 18]),
+                    "belum_subsls_qty": _safe_int(vals[offset + 19]), "belum_subsls_pct": _fmt_pct(vals[offset + 20]),
+                }
+                if offset == 1 and not pd.isna(vals[0]):
+                    rec["operator"] = str(vals[0]).strip()
+                records.append(rec)
+
+    elif ext == ".pdf":
+        reader = PdfReader(filepath)
+        full_text = "\n".join(page.extract_text() or "" for page in reader.pages)
+        if "Jenis Data: Usaha" in full_text:
+            category = "usaha"
+        elif "Jenis Data: Individu" in full_text:
+            category = "individu"
+        elif "Jenis Data: Keluarga" in full_text:
+            category = "keluarga"
+        else:
+            raise ValueError("Header Jenis Data tidak ditemukan pada file PDF.")
+
+        pattern = re.compile(
+            r"(\[?\d{16}\]?.*?)\s+"
+            r"(\d+)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+([\d.]+%)\s+"
+            r"(\d+)\s+(\d+)\s+([\d.]+%)\s+(\d+)\s+([\d.]+%)"
+        )
+        clean_text = re.sub(r"\s+", " ", full_text)
+        for m in pattern.finditer(clean_text):
+            g = m.groups()
+            records.append({
+                "wilayah": g[0].strip(),
+                "target": int(g[1]),
+                "match_qty": int(g[2]), "match_pct": g[3],
+                "mungkin_qty": int(g[4]), "mungkin_pct": g[5],
+                "pes_qty": int(g[6]), "pes_pct": g[7],
+                "se_qty": int(g[8]), "se_pct": g[9],
+                "belum_qty": int(g[10]), "belum_pct": g[11],
+                "app_qty": int(g[12]), "app_pct": g[13],
+                "rej_qty": int(g[14]), "rej_pct": g[15],
+                "target_subsls": int(g[16]),
+                "selesai_qty": int(g[17]), "selesai_pct": g[18],
+                "belum_subsls_qty": int(g[19]), "belum_subsls_pct": g[20],
+            })
+    else:
+        raise ValueError("Format file harus .xlsx atau .pdf")
+
+    return category, records
+
+
+# ==========================================
+# 4. HELPER TANGGAL 9 - 31 DESEMBER 2026
+# ==========================================
+HARI_ID = ["Senin", "Selasa", "Rabu", "Kamis", "Jumat", "Sabtu", "Minggu"]
+BULAN_ID = ["", "Januari", "Februari", "Maret", "April", "Mei", "Juni",
+            "Juli", "Agustus", "September", "Oktober", "November", "Desember"]
+
+
+def format_tgl_indo(date_str: str) -> str:
+    d = datetime.strptime(date_str, "%Y-%m-%d")
+    return f"{d.day} {BULAN_ID[d.month]} {d.year}"
+
+
+def build_december_schedule(user_id: int):
+    conn = get_db()
+    rows = conn.execute("SELECT * FROM daily_admin WHERE user_id = ?", (user_id,)).fetchall()
+    conn.close()
+    by_date = {r["report_date"]: dict(r) for r in rows}
+
+    start_d = date(2026, 12, 9)
+    end_d = date(2026, 12, 31)
+    total_days = (end_d - start_d).days + 1
+
+    schedule = []
+    cnt_presensi = 0
+    cnt_foto = 0
+    cnt_file_slots = 0
+
+    cur = start_d
+    while cur <= end_d:
+        iso = cur.isoformat()
+        rec = by_date.get(iso, {})
+        has_presensi = bool(rec.get("presensi_status"))
+        has_foto = bool(rec.get("foto_local_path") or rec.get("foto_drive_url"))
+        has_usaha = bool(rec.get("usaha_json"))
+        has_individu = bool(rec.get("individu_json"))
+        has_keluarga = bool(rec.get("keluarga_json"))
+
+        usaha_needs_confirm = has_usaha and not bool(rec.get("usaha_excel_confirmed")) and is_matching_rows_incomplete(_parse_json_rows(rec.get("usaha_json")))
+        individu_needs_confirm = has_individu and not bool(rec.get("individu_excel_confirmed")) and is_matching_rows_incomplete(_parse_json_rows(rec.get("individu_json")))
+        keluarga_needs_confirm = has_keluarga and not bool(rec.get("keluarga_excel_confirmed")) and is_matching_rows_incomplete(_parse_json_rows(rec.get("keluarga_json")))
+
+        if has_presensi:
+            cnt_presensi += 1
+        if has_foto:
+            cnt_foto += 1
+        cnt_file_slots += int(has_usaha) + int(has_individu) + int(has_keluarga)
+
+        schedule.append({
+            "iso_date": iso,
+            "hari_tanggal": f"{HARI_ID[cur.weekday()]}, {cur.day} Desember 2026",
+            "presensi_status": rec.get("presensi_status"),
+            "presensi_jam": rec.get("presensi_jam"),
+            "foto_drive_url": rec.get("foto_drive_url"),
+            "foto_local_path": rec.get("foto_local_path"),
+            "has_foto": has_foto,
+            "has_usaha": has_usaha,
+            "usaha_drive_url": rec.get("usaha_drive_url"),
+            "usaha_source": rec.get("usaha_source"),
+            "usaha_excel_confirmed": bool(rec.get("usaha_excel_confirmed")),
+            "usaha_needs_confirm": usaha_needs_confirm,
+            "has_individu": has_individu,
+            "individu_drive_url": rec.get("individu_drive_url"),
+            "individu_source": rec.get("individu_source"),
+            "individu_excel_confirmed": bool(rec.get("individu_excel_confirmed")),
+            "individu_needs_confirm": individu_needs_confirm,
+            "has_keluarga": has_keluarga,
+            "keluarga_drive_url": rec.get("keluarga_drive_url"),
+            "keluarga_source": rec.get("keluarga_source"),
+            "keluarga_excel_confirmed": bool(rec.get("keluarga_excel_confirmed")),
+            "keluarga_needs_confirm": keluarga_needs_confirm,
+        })
+        cur += timedelta(days=1)
+
+    stats = {
+        "pct_presensi": round(cnt_presensi / total_days * 100, 1),
+        "cnt_presensi": cnt_presensi,
+        "pct_foto": round(cnt_foto / total_days * 100, 1),
+        "cnt_foto": cnt_foto,
+        "pct_file": round(cnt_file_slots / (total_days * 3) * 100, 1),
+        "cnt_file": cnt_file_slots,
+        "total_days": total_days
+    }
+    return schedule, stats
+
+
+# ==========================================
+# 5. HEALTHCHECK & ROUTING LOGIN (EMAIL + PASSWORD)
+# ==========================================
+@app.get("/health")
+async def health_check():
+    return {"status": "ok"}
+
+
+@app.get("/", response_class=HTMLResponse)
+async def root(request: Request, session_token: Optional[str] = Cookie(default=None)):
+    user = get_current_user(session_token)
+    if not user:
+        return templates.TemplateResponse(request, "login.html", {"error": None, "email": ""})
+    if user["role"] == "admin":
+        return RedirectResponse(url="/admin", status_code=302)
+    return RedirectResponse(url="/dashboard", status_code=302)
+
+
+@app.get("/login", response_class=HTMLResponse)
+async def login_page(request: Request, session_token: Optional[str] = Cookie(default=None)):
+    user = get_current_user(session_token)
+    if user:
+        target_url = "/admin" if user["role"] == "admin" else "/dashboard"
+        return RedirectResponse(url=target_url, status_code=302)
+    return templates.TemplateResponse(request, "login.html", {"error": None, "email": ""})
+
+
+@app.post("/login")
+async def login(request: Request, email: str = Form(...), password: str = Form(...)):
+    user = get_user_by_email(email)
+    if not user or not verify_password(password, user["password_hash"]):
+        return templates.TemplateResponse(request, "login.html", {
+            "error": "Email atau Password salah. Silakan periksa kembali.",
+            "email": email.strip()
+        })
+    target_url = "/admin" if user["role"] == "admin" else "/dashboard"
+    resp = RedirectResponse(url=target_url, status_code=302)
+    resp.set_cookie(
+        key="session_token",
+        value=create_session_token(user["email"]),
+        httponly=True,
+        samesite="lax",
+        max_age=86400 * 30
+    )
+    resp.delete_cookie("user_email")
+    return resp
+
+
+@app.get("/logout")
+async def logout():
+    resp = RedirectResponse(url="/login", status_code=302)
+    resp.delete_cookie("session_token")
+    resp.delete_cookie("user_email")
+    return resp
+
+
+def build_clerical_progress(user_id: int, filter_date: Optional[str] = None, mode: str = "detail"):
+    conn = get_db()
+    rows = conn.execute("""
+        SELECT report_date,
+               usaha_json, usaha_source, usaha_excel_confirmed,
+               individu_json, individu_source, individu_excel_confirmed,
+               keluarga_json, keluarga_source, keluarga_excel_confirmed
+        FROM daily_admin
+        WHERE user_id = ?
+        ORDER BY report_date ASC
+    """, (user_id,)).fetchall()
+    conn.close()
+
+    available_dates = []
+    parsed_history = []
+    for r in rows:
+        d = dict(r)
+        parsed = {}
+        sources = {}
+        confirmed_map = {}
+        has_any = False
+        for key in ("usaha", "individu", "keluarga"):
+            raw = d.get(f"{key}_json")
+            has_raw = bool(raw)
+            items = _parse_json_rows(raw)
+            parsed[key] = items
+            src = (d.get(f"{key}_source") or "").lower()
+            if not src and items:
+                src = "excel" if items[0].get("source_format") == "operator" else "pdf"
+            sources[key] = src
+            confirmed_map[key] = bool(d.get(f"{key}_excel_confirmed"))
+            if has_raw:
+                has_any = True
+        if has_any:
+            tgl_indo = format_tgl_indo(d["report_date"])
+            available_dates.append({"iso_date": d["report_date"], "label": tgl_indo})
+            parsed_history.append({
+                "report_date": d["report_date"],
+                "tanggal_indo": tgl_indo,
+                "data": parsed,
+                "raw_present": {k: bool(d.get(f"{k}_json")) for k in ("usaha", "individu", "keluarga")},
+                "sources": sources,
+                "confirmed": confirmed_map,
+            })
+
+    section_meta = [
+        ("usaha", "Matching Clerical Usaha", "Target Usaha Matching"),
+        ("individu", "Matching Clerical Individu", "Target Individu Matching"),
+        ("keluarga", "Matching Clerical Keluarga", "Target Keluarga Matching"),
+    ]
+
+    sections = []
+    for key, title, target_label in section_meta:
+        detail_rows = []
+        subsls_rows = []
+        incomplete_dates = []
+        date_count = 0
+
+        for h in parsed_history:
+            if filter_date and h["report_date"] != filter_date:
+                continue
+            items = h["data"][key]
+            if not h["raw_present"][key]:
+                continue
+            date_count += 1
+            src = h["sources"][key]
+            is_conf = h["confirmed"][key]
+            needs_confirm = (not is_conf) and is_matching_rows_incomplete(items)
+
+            if needs_confirm:
+                incomplete_dates.append({
+                    "report_date": h["report_date"],
+                    "tanggal_indo": h["tanggal_indo"],
+                    "source": src or "file",
+                })
+
+            if not items:
+                continue
+            agg = aggregate_rows(items)
+
+            if mode == "rekap":
+                detail_rows.append({
+                    **agg,
+                    "report_date": h["report_date"],
+                    "tanggal_indo": h["tanggal_indo"],
+                    "file_source": src,
+                    "excel_confirmed": is_conf,
+                    "needs_confirm": needs_confirm,
+                    "is_total": False,
+                })
+            else:
+                for item in items:
+                    detail_rows.append({
+                        **item,
+                        "report_date": h["report_date"],
+                        "tanggal_indo": h["tanggal_indo"],
+                        "file_source": src,
+                        "excel_confirmed": is_conf,
+                        "needs_confirm": needs_confirm,
+                        "is_total": False,
+                    })
+                if len(items) > 1:
+                    detail_rows.append({
+                        **agg,
+                        "report_date": h["report_date"],
+                        "tanggal_indo": h["tanggal_indo"],
+                        "file_source": src,
+                        "excel_confirmed": is_conf,
+                        "needs_confirm": needs_confirm,
+                        "is_total": True,
+                    })
+
+            subsls_rows.append({
+                "report_date": h["report_date"],
+                "tanggal_indo": h["tanggal_indo"],
+                "file_source": src,
+                "excel_confirmed": is_conf,
+                "needs_confirm": needs_confirm,
+                "target_subsls": agg["target_subsls"],
+                "selesai_qty": agg["selesai_qty"],
+                "selesai_pct": agg["selesai_pct"],
+                "belum_subsls_qty": agg["belum_subsls_qty"],
+                "belum_subsls_pct": agg["belum_subsls_pct"],
+            })
+
+        sections.append({
+            "key": key,
+            "title": title,
+            "target_label": target_label,
+            "detail_rows": detail_rows,
+            "subsls_rows": subsls_rows,
+            "incomplete_dates": incomplete_dates,
+            "date_count": date_count,
+        })
+
+    return sections, available_dates
+
+
+@app.get("/dashboard", response_class=HTMLResponse)
+async def dashboard(
+    request: Request,
+    tab: str = "input",
+    edit_date: Optional[str] = None,
+    filter_date: Optional[str] = None,
+    mode: str = "detail",
+    jenis: str = "semua",
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        return RedirectResponse(url="/login", status_code=302)
+
+    target_date = edit_date if edit_date else date.today().isoformat()
+    if not edit_date and (target_date < "2026-12-09" or target_date > "2026-12-31"):
+        target_date = "2026-12-09"
+
+    conn = get_db()
+    existing_day = conn.execute(
+        "SELECT * FROM daily_admin WHERE user_id = ? AND report_date = ?",
+        (user["id"], target_date)
+    ).fetchone()
+    conn.close()
+
+    schedule, stats = build_december_schedule(user["id"])
+    clean_mode = "rekap" if mode == "rekap" else "detail"
+    clean_jenis = jenis if jenis in ("semua", "usaha", "individu", "keluarga") else "semua"
+    clean_filter_date = filter_date.strip() if filter_date and filter_date.strip() else None
+    clerical_sections, clerical_dates = build_clerical_progress(
+        user["id"], filter_date=clean_filter_date, mode=clean_mode
+    )
+
+    day_data = dict(existing_day) if existing_day else {}
+    for cat in ("usaha", "individu", "keluarga"):
+        has_cat = bool(day_data.get(f"{cat}_json"))
+        day_data[f"{cat}_needs_confirm"] = (
+            has_cat
+            and not bool(day_data.get(f"{cat}_excel_confirmed"))
+            and is_matching_rows_incomplete(_parse_json_rows(day_data.get(f"{cat}_json")))
+        )
+
+    return templates.TemplateResponse(request, "app.html", {
+        "user": user,
+        "user_sls_codes": extract_sls_codes(user.get("sls_dikerjakan")),
+        "active_tab": tab,
+        "target_date": target_date,
+        "is_edit_mode": bool(edit_date),
+        "day_data": day_data,
+        "schedule": schedule,
+        "stats": stats,
+        "clerical_sections": clerical_sections,
+        "clerical_dates": clerical_dates,
+        "filter_date": clean_filter_date or "",
+        "view_mode": clean_mode,
+        "jenis_filter": clean_jenis,
+        "gas_url": get_setting("gas_url"),
+        "drive_folder_url": get_setting("drive_folder_url")
+    })
+
+
+@app.get("/api/export-clerical-excel")
+async def export_clerical_excel(
+    filter_date: Optional[str] = None,
+    mode: str = "detail",
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    clean_mode = "rekap" if mode == "rekap" else "detail"
+    clean_filter_date = filter_date.strip() if filter_date and filter_date.strip() else None
+    sections, _ = build_clerical_progress(user["id"], filter_date=clean_filter_date, mode=clean_mode)
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        for sec in sections:
+            det_records = [
+                {
+                    "Tanggal": r["tanggal_indo"],
+                    "Sumber": (r.get("file_source") or "").upper(),
+                    "Konfirmasi Excel": ("Terkonfirmasi" if r.get("excel_confirmed") else "Belum Dikonfirmasi") if r.get("file_source") == "excel" else "-",
+                    "SubSLS": r["wilayah"],
+                    sec["target_label"]: r["target"],
+                    "Match (Jumlah)": r["match_qty"],
+                    "Match (%)": r["match_pct"],
+                    "Mungkin Match (Jumlah)": r["mungkin_qty"],
+                    "Mungkin Match (%)": r["mungkin_pct"],
+                    "Hanya ada di PES (Jumlah)": r["pes_qty"],
+                    "Hanya ada di PES (%)": r["pes_pct"],
+                    "Hanya ada di SE (Jumlah)": r["se_qty"],
+                    "Hanya ada di SE (%)": r["se_pct"],
+                    "Belum Clerical (Jumlah)": r["belum_qty"],
+                    "Belum Clerical (%)": r["belum_pct"],
+                    "Approved (Jumlah)": r["app_qty"],
+                    "Approved (%)": r["app_pct"],
+                    "Rejected (Jumlah)": r["rej_qty"],
+                    "Rejected (%)": r["rej_pct"],
+                }
+                for r in sec["detail_rows"]
+            ]
+            pd.DataFrame(det_records).to_excel(writer, index=False, sheet_name=f"Clerical_{sec['key'].capitalize()}")
+
+            sub_records = [
+                {
+                    "Tanggal": r["tanggal_indo"],
+                    "Target SubSLS": r["target_subsls"],
+                    "Selesai Clerical (Jumlah)": r["selesai_qty"],
+                    "Selesai Clerical (%)": r["selesai_pct"],
+                    "Belum Selesai (Jumlah)": r["belum_subsls_qty"],
+                    "Belum Selesai (%)": r["belum_subsls_pct"],
+                }
+                for r in sec["subsls_rows"]
+            ]
+            pd.DataFrame(sub_records).to_excel(writer, index=False, sheet_name=f"SubSLS_{sec['key'].capitalize()}")
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", user["nama_petugas"])
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="Progress_Harian_Clerical_{safe_name}.xlsx"'},
+    )
+
+
+# ==========================================
+# 6. PANEL ADMIN (KELOLA USER/PASSWORD & DATABASE)
+# ==========================================
+@app.get("/admin", response_class=HTMLResponse)
+async def admin_panel(
+    request: Request,
+    tab: str = "users",
+    filter_user_id: Optional[int] = None,
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user or user["role"] != "admin":
+        return RedirectResponse(url="/", status_code=302)
+
+    conn = get_db()
+    all_users = [dict(r) for r in conn.execute(
+        "SELECT id, email, nama_petugas, nik, sobat_id, sls_dikerjakan, role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan FROM users ORDER BY role ASC, nama_petugas ASC"
+    ).fetchall()]
+
+    user_summaries = []
+    for u in all_users:
+        _, st = build_december_schedule(u["id"])
+        u_copy = dict(u)
+        u_copy["stats"] = st
+        u_copy["sls_count"] = len(extract_sls_codes(u.get("sls_dikerjakan")))
+        user_summaries.append(u_copy)
+
+    if filter_user_id:
+        daily_rows = [dict(r) for r in conn.execute("""
+            SELECT d.*, u.nama_petugas, u.email, u.kabupaten_kota
+            FROM daily_admin d JOIN users u ON d.user_id = u.id
+            WHERE d.user_id = ? ORDER BY d.report_date DESC
+        """, (filter_user_id,)).fetchall()]
+    else:
+        daily_rows = [dict(r) for r in conn.execute("""
+            SELECT d.*, u.nama_petugas, u.email, u.kabupaten_kota
+            FROM daily_admin d JOIN users u ON d.user_id = u.id
+            ORDER BY d.report_date DESC, u.nama_petugas ASC
+        """).fetchall()]
+
+    conn.close()
+
+    for dr in daily_rows:
+        for cat in ("usaha", "individu", "keluarga"):
+            has_cat = bool(dr.get(f"{cat}_json"))
+            dr[f"{cat}_needs_confirm"] = (
+                has_cat
+                and not bool(dr.get(f"{cat}_excel_confirmed"))
+                and is_matching_rows_incomplete(_parse_json_rows(dr.get(f"{cat}_json")))
+            )
+
+    return templates.TemplateResponse(request, "admin.html", {
+        "user": user,
+        "active_tab": tab,
+        "all_users": user_summaries,
+        "daily_rows": daily_rows,
+        "filter_user_id": filter_user_id,
+        "gas_url": get_setting("gas_url"),
+        "drive_folder_url": get_setting("drive_folder_url")
+    })
+
+
+@app.post("/admin/users/save")
+async def admin_save_user(
+    user_id: Optional[str] = Form(None),
+    email: str = Form(...),
+    password: str = Form(""),
+    nama_petugas: str = Form(...),
+    nik: str = Form(""),
+    sobat_id: str = Form(""),
+    sls_dikerjakan: str = Form(""),
+    role: str = Form("petugas"),
+    provinsi: str = Form("Jawa Timur"),
+    kabupaten_kota: str = Form(...),
+    waktu_pelaksanaan: str = Form("9 - 31 Desember 2026"),
+    tembusan: str = Form(""),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    conn = get_db()
+    try:
+        if user_id and user_id.strip():
+            if password.strip():
+                conn.execute("""
+                    UPDATE users SET email=?, password_hash=?, nama_petugas=?, nik=?, sobat_id=?, sls_dikerjakan=?, role=?, provinsi=?, kabupaten_kota=?, waktu_pelaksanaan=?, tembusan=?
+                    WHERE id=?
+                """, (email.strip().lower(), hash_password(password), nama_petugas.strip(), nik.strip(), sobat_id.strip(), sls_dikerjakan.strip(), role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan, int(user_id)))
+            else:
+                conn.execute("""
+                    UPDATE users SET email=?, nama_petugas=?, nik=?, sobat_id=?, sls_dikerjakan=?, role=?, provinsi=?, kabupaten_kota=?, waktu_pelaksanaan=?, tembusan=?
+                    WHERE id=?
+                """, (email.strip().lower(), nama_petugas.strip(), nik.strip(), sobat_id.strip(), sls_dikerjakan.strip(), role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan, int(user_id)))
+        else:
+            pwd_to_use = password.strip() if password.strip() else "user"
+            conn.execute("""
+                INSERT INTO users (email, password_hash, nama_petugas, nik, sobat_id, sls_dikerjakan, role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(email) DO UPDATE SET
+                    password_hash=excluded.password_hash,
+                    nama_petugas=excluded.nama_petugas,
+                    nik=excluded.nik,
+                    sobat_id=excluded.sobat_id,
+                    sls_dikerjakan=excluded.sls_dikerjakan,
+                    role=excluded.role,
+                    provinsi=excluded.provinsi,
+                    kabupaten_kota=excluded.kabupaten_kota,
+                    waktu_pelaksanaan=excluded.waktu_pelaksanaan,
+                    tembusan=excluded.tembusan
+            """, (email.strip().lower(), hash_password(pwd_to_use), nama_petugas.strip(), nik.strip(), sobat_id.strip(), sls_dikerjakan.strip(), role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan))
+        conn.commit()
+    except sqlite3.IntegrityError:
+        conn.close()
+        return RedirectResponse(url="/admin?tab=users&msg=duplicate_email", status_code=302)
+    conn.close()
+    return RedirectResponse(url="/admin?tab=users&msg=saved", status_code=302)
+
+
+@app.post("/admin/users/delete/{target_id}")
+async def admin_delete_user(target_id: int, session_token: Optional[str] = Cookie(default=None)):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    if admin["id"] == target_id:
+        return RedirectResponse(url="/admin?tab=users&msg=self_error", status_code=302)
+
+    conn = get_db()
+    conn.execute("DELETE FROM daily_admin WHERE user_id = ?", (target_id,))
+    conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin?tab=users&msg=deleted", status_code=302)
+
+
+@app.get("/admin/users/template-excel")
+async def admin_download_user_template(session_token: Optional[str] = Cookie(default=None)):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    sample_df = pd.DataFrame([
+        {
+            "Nama Lengkap": "Budi Santoso",
+            "NIK": "3578010101950001",
+            "SOBAT ID": "357822040001",
+            "Email": "petugas1@gmail.com",
+            "Password": "user",
+            "Role": "petugas",
+            "Alamat Provinsi": "Jawa Timur",
+            "Alamat Kab/Kota": "Madiun",
+            "SLS yang dikerjakan": "3519040010000700 (282), 3519050003001502 (192)",
+            "Waktu Pelaksanaan": "9 - 31 Desember 2026",
+            "Tembusan": "Kepala BPS Kabupaten Madiun",
+        },
+        {
+            "Nama Lengkap": "Admin Wilayah",
+            "NIK": "",
+            "SOBAT ID": "",
+            "Email": "admin2@gmail.com",
+            "Password": "admin",
+            "Role": "admin",
+            "Alamat Provinsi": "Jawa Timur",
+            "Alamat Kab/Kota": "Surabaya",
+            "SLS yang dikerjakan": "",
+            "Waktu Pelaksanaan": "9 - 31 Desember 2026",
+            "Tembusan": "Kepala BPS Provinsi Jawa Timur",
+        },
+    ])
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        sample_df.to_excel(writer, index=False, sheet_name="Users")
+    buf.seek(0)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": 'attachment; filename="template_import_users.xlsx"'},
+    )
+
+
+def _normalize_excel_col(col_name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(col_name).strip().lower()).strip("_")
+
+
+def _clean_cell(val) -> str:
+    if val is None or pd.isna(val):
+        return ""
+    s = str(val).strip()
+    return "" if s.lower() == "nan" else s
+
+
+@app.post("/admin/users/import-excel")
+async def admin_import_users_excel(
+    request: Request,
+    excel_file: UploadFile = File(...),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    wants_json = request.headers.get("x-requested-with") == "XMLHttpRequest"
+
+    def error_resp(msg: str):
+        if wants_json:
+            return JSONResponse({"status": "error", "message": msg}, status_code=400)
+        return RedirectResponse(
+            url=f"/admin?tab=users&msg=import_error&detail={quote_plus(msg)}",
+            status_code=302,
+        )
+
+    ext = os.path.splitext(excel_file.filename or "")[1].lower()
+    if ext not in (".xlsx", ".xls", ".csv"):
+        return error_resp("Format file harus .xlsx, .xls, atau .csv")
+
+    try:
+        raw_bytes = await excel_file.read()
+        if ext == ".csv":
+            df = pd.read_csv(io.BytesIO(raw_bytes), dtype=str)
+        else:
+            df = pd.read_excel(io.BytesIO(raw_bytes), dtype=str)
+    except Exception as e:
+        return error_resp(f"Gagal membaca file: {e}")
+
+    col_aliases = {
+        "email": {"email", "email_login", "alamat_email"},
+        "password": {"password", "kata_sandi", "sandi"},
+        "nama_petugas": {"nama_petugas", "nama", "nama_lengkap", "nama_lengkap_petugas"},
+        "nik": {"nik", "no_ktp", "nomor_induk_kependudukan"},
+        "sobat_id": {"sobat_id", "id_sobat", "idsobat"},
+        "sls_dikerjakan": {"sls_yang_dikerjakan", "sls_dikerjakan", "daftar_sls", "sls", "subsls", "id_sls"},
+        "role": {"role", "peran", "level"},
+        "provinsi": {"provinsi", "propinsi", "alamat_provinsi"},
+        "kabupaten_kota": {"kabupaten_kota", "kabupaten", "kota", "kab_kota", "alamat_kab_kota", "alamat_kabupaten_kota"},
+        "waktu_pelaksanaan": {"waktu_pelaksanaan", "waktu", "periode"},
+        "tembusan": {"tembusan"},
+    }
+
+    def _find_col_map(columns):
+        cmap = {}
+        for orig_col in columns:
+            norm = _normalize_excel_col(orig_col)
+            for field, aliases in col_aliases.items():
+                if norm in aliases and field not in cmap:
+                    cmap[field] = orig_col
+                    break
+        return cmap
+
+    col_map = _find_col_map(df.columns)
+    # Jika header berada beberapa baris di bawah judul tabel (mis. baris 2-10), cari otomatis
+    if "email" not in col_map or "nama_petugas" not in col_map:
+        try:
+            raw_df = (
+                pd.read_csv(io.BytesIO(raw_bytes), header=None, dtype=str)
+                if ext == ".csv"
+                else pd.read_excel(io.BytesIO(raw_bytes), header=None, dtype=str)
+            )
+            for r_idx in range(min(15, len(raw_df))):
+                candidate_cols = [str(v) if not pd.isna(v) else f"col_{i}" for i, v in enumerate(raw_df.iloc[r_idx].tolist())]
+                cand_map = _find_col_map(candidate_cols)
+                if "email" in cand_map and "nama_petugas" in cand_map:
+                    df = raw_df.iloc[r_idx + 1:].copy()
+                    df.columns = candidate_cols
+                    col_map = cand_map
+                    break
+        except Exception:
+            pass
+
+    if "email" not in col_map or "nama_petugas" not in col_map:
+        return error_resp("Kolom wajib email dan nama_petugas / Nama Lengkap tidak ditemukan. Gunakan template Excel yang disediakan.")
+
+    added = 0
+    updated = 0
+    skipped = 0
+
+    def _strip_bps_code(val: str) -> str:
+        return re.sub(r"^\(\d+\)\s*", "", val or "").strip()
+
+    conn = get_db()
+    for _, row in df.iterrows():
+        email_val = _clean_cell(row.get(col_map["email"])).lower()
+        nama_val = _clean_cell(row.get(col_map["nama_petugas"]))
+        if not email_val and not nama_val:
+            continue
+        if "@" not in email_val or not nama_val:
+            skipped += 1
+            continue
+
+        pwd_val = _clean_cell(row.get(col_map["password"])) if "password" in col_map else ""
+        nik_val = _clean_cell(row.get(col_map["nik"])) if "nik" in col_map else ""
+        sobat_val = _clean_cell(row.get(col_map["sobat_id"])) if "sobat_id" in col_map else ""
+        sls_val = _clean_cell(row.get(col_map["sls_dikerjakan"])) if "sls_dikerjakan" in col_map else ""
+        role_raw = _clean_cell(row.get(col_map["role"])).lower() if "role" in col_map else ""
+        role_val = "admin" if role_raw == "admin" else "petugas"
+        prov_val = _strip_bps_code(_clean_cell(row.get(col_map["provinsi"])) if "provinsi" in col_map else "") or "Jawa Timur"
+        kab_val = _strip_bps_code(_clean_cell(row.get(col_map["kabupaten_kota"])) if "kabupaten_kota" in col_map else "") or "Madiun"
+        waktu_val = (_clean_cell(row.get(col_map["waktu_pelaksanaan"])) if "waktu_pelaksanaan" in col_map else "") or "9 - 31 Desember 2026"
+        tembusan_val = (_clean_cell(row.get(col_map["tembusan"])) if "tembusan" in col_map else "") or "Kepala BPS Kabupaten/Kota"
+
+        existing = conn.execute("SELECT id, role FROM users WHERE LOWER(email) = LOWER(?)", (email_val,)).fetchone()
+        if existing:
+            # Jangan sampai admin yang sedang login tidak sengaja turun role menjadi petugas
+            final_role = "admin" if existing["id"] == admin["id"] else role_val
+            if pwd_val:
+                conn.execute("""
+                    UPDATE users
+                    SET password_hash=?, nama_petugas=?, nik=?, sobat_id=?, sls_dikerjakan=?, role=?, provinsi=?, kabupaten_kota=?, waktu_pelaksanaan=?, tembusan=?
+                    WHERE id=?
+                """, (hash_password(pwd_val), nama_val, nik_val, sobat_val, sls_val, final_role, prov_val, kab_val, waktu_val, tembusan_val, existing["id"]))
+            else:
+                conn.execute("""
+                    UPDATE users
+                    SET nama_petugas=?, nik=?, sobat_id=?, sls_dikerjakan=?, role=?, provinsi=?, kabupaten_kota=?, waktu_pelaksanaan=?, tembusan=?
+                    WHERE id=?
+                """, (nama_val, nik_val, sobat_val, sls_val, final_role, prov_val, kab_val, waktu_val, tembusan_val, existing["id"]))
+            updated += 1
+        else:
+            pwd_to_use = pwd_val if pwd_val else "user"
+            conn.execute("""
+                INSERT INTO users (email, password_hash, nama_petugas, nik, sobat_id, sls_dikerjakan, role, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (email_val, hash_password(pwd_to_use), nama_val, nik_val, sobat_val, sls_val, role_val, prov_val, kab_val, waktu_val, tembusan_val))
+            added += 1
+
+    conn.commit()
+    conn.close()
+    redirect_url = f"/admin?tab=users&msg=imported&added={added}&updated={updated}&skipped={skipped}"
+    if wants_json:
+        return JSONResponse({
+            "status": "success",
+            "message": f"Import Excel selesai: {added} ditambah, {updated} diperbarui, {skipped} dilewati.",
+            "redirect_url": redirect_url,
+        })
+    return RedirectResponse(url=redirect_url, status_code=302)
+
+
+@app.post("/admin/daily/save")
+async def admin_save_daily(
+    daily_id: Optional[str] = Form(None),
+    target_user_id: int = Form(...),
+    report_date: str = Form(...),
+    presensi_status: str = Form(""),
+    presensi_jam: str = Form(""),
+    presensi_catatan: str = Form(""),
+    foto_drive_url: str = Form(""),
+    foto_caption: str = Form(""),
+    usaha_drive_url: str = Form(""),
+    individu_drive_url: str = Form(""),
+    keluarga_drive_url: str = Form(""),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    if daily_id and daily_id.strip():
+        conn.execute("""
+            UPDATE daily_admin SET
+                user_id=?, report_date=?, presensi_status=?, presensi_jam=?, presensi_catatan=?,
+                foto_drive_url=?, foto_caption=?, usaha_drive_url=?, individu_drive_url=?, keluarga_drive_url=?, updated_at=?
+            WHERE id=?
+        """, (
+            target_user_id, report_date, presensi_status or None, presensi_jam or None, presensi_catatan,
+            foto_drive_url or None, foto_caption, usaha_drive_url or None, individu_drive_url or None, keluarga_drive_url or None,
+            now_str, int(daily_id)
+        ))
+    else:
+        conn.execute("""
+            INSERT INTO daily_admin (
+                user_id, report_date, presensi_status, presensi_jam, presensi_catatan,
+                foto_drive_url, foto_caption, usaha_drive_url, individu_drive_url, keluarga_drive_url, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(user_id, report_date) DO UPDATE SET
+                presensi_status=excluded.presensi_status,
+                presensi_jam=excluded.presensi_jam,
+                presensi_catatan=excluded.presensi_catatan,
+                foto_drive_url=excluded.foto_drive_url,
+                foto_caption=excluded.foto_caption,
+                usaha_drive_url=excluded.usaha_drive_url,
+                individu_drive_url=excluded.individu_drive_url,
+                keluarga_drive_url=excluded.keluarga_drive_url,
+                updated_at=excluded.updated_at
+        """, (
+            target_user_id, report_date, presensi_status or None, presensi_jam or datetime.now().strftime("%H:%M:%S"),
+            presensi_catatan, foto_drive_url or None, foto_caption, usaha_drive_url or None,
+            individu_drive_url or None, keluarga_drive_url or None, now_str
+        ))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin?tab=database&msg=saved", status_code=302)
+
+
+@app.post("/admin/daily/delete/{daily_id}")
+async def admin_delete_daily(daily_id: int, session_token: Optional[str] = Cookie(default=None)):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    conn = get_db()
+    conn.execute("DELETE FROM daily_admin WHERE id = ?", (daily_id,))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin?tab=database&msg=deleted", status_code=302)
+
+
+@app.post("/admin/settings/save")
+async def admin_save_settings(
+    gas_url: str = Form(""),
+    drive_folder_url: str = Form(""),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+    conn = get_db()
+    conn.execute("UPDATE app_settings SET value=? WHERE key='gas_url'", (gas_url.strip(),))
+    conn.execute("UPDATE app_settings SET value=? WHERE key='drive_folder_url'", (drive_folder_url.strip(),))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/admin?tab=settings&msg=saved", status_code=302)
+
+
+# ==========================================
+# 7. API SIMPAN PER GRID PETUGAS (PRESENSI, FOTO, FILE)
+# ==========================================
+@app.post("/api/save-presensi")
+async def save_presensi(
+    report_date: str = Form(...),
+    presensi_status: str = Form(...),
+    presensi_catatan: str = Form(""),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    jam_now = datetime.now().strftime("%H:%M:%S")
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    conn.execute("""
+        INSERT INTO daily_admin (user_id, report_date, presensi_status, presensi_jam, presensi_catatan, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, report_date) DO UPDATE SET
+            presensi_status=excluded.presensi_status,
+            presensi_jam=excluded.presensi_jam,
+            presensi_catatan=excluded.presensi_catatan,
+            updated_at=excluded.updated_at
+    """, (user["id"], report_date, presensi_status, jam_now, presensi_catatan, now_str))
+    conn.commit()
+    conn.close()
+    return JSONResponse({"status": "success", "message": f"Presensi ({presensi_status}) tanggal {report_date} tersimpan!"})
+
+
+@app.post("/api/save-foto")
+async def save_foto(
+    report_date: str = Form(...),
+    foto_caption: str = Form(""),
+    photo: UploadFile = File(...),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    raw_path = os.path.join(UPLOAD_DIR, f"raw_{user['id']}_{report_date}_{photo.filename}")
+    comp_filename = f"Foto_{report_date}_{user['nama_petugas'].replace(' ', '_')}.jpg"
+    comp_path = os.path.join(UPLOAD_DIR, comp_filename)
+
+    with open(raw_path, "wb") as buf:
+        shutil.copyfileobj(photo.file, buf)
+
+    compress_image(raw_path, comp_path, max_width=1200, quality=75)
+    if os.path.exists(raw_path):
+        os.remove(raw_path)
+
+    drive_url = push_file_to_drive(comp_path, comp_filename, "image/jpeg", "Dokumentasi_Foto")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    conn.execute("""
+        INSERT INTO daily_admin (user_id, report_date, foto_local_path, foto_drive_url, foto_caption, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(user_id, report_date) DO UPDATE SET
+            foto_local_path=excluded.foto_local_path,
+            foto_drive_url=COALESCE(NULLIF(excluded.foto_drive_url, ''), daily_admin.foto_drive_url),
+            foto_caption=excluded.foto_caption,
+            updated_at=excluded.updated_at
+    """, (user["id"], report_date, comp_path, drive_url, foto_caption, now_str))
+    conn.commit()
+    conn.close()
+
+    return JSONResponse({
+        "status": "success",
+        "message": "Foto berhasil dikompres, disimpan, & diupload ke Drive!",
+        "drive_url": drive_url
+    })
+
+
+@app.post("/api/save-files")
+async def save_files(
+    report_date: str = Form(...),
+    problems: List[str] = Form([]),
+    solutions: List[str] = Form([]),
+    matching_files: List[UploadFile] = File(...),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    updates = {}
+    uploaded_summary = []
+
+    for f in matching_files:
+        if not f.filename:
+            continue
+        ext = os.path.splitext(f.filename)[1].lower()
+        temp_path = os.path.join(UPLOAD_DIR, f"{user['id']}_{report_date}_{f.filename}")
+        with open(temp_path, "wb") as buf:
+            shutil.copyfileobj(f.file, buf)
+
+        try:
+            cat, rows = parse_matching_file(temp_path)
+        except ValueError as e:
+            return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
+
+        allowed_codes = extract_sls_codes(user.get("sls_dikerjakan"))
+        filtered_rows, excluded_count = filter_rows_for_user(rows, user)
+        if allowed_codes and not filtered_rows:
+            return JSONResponse({
+                "status": "error",
+                "message": (
+                    f"File '{f.filename}' tidak memuat data yang sesuai dengan daftar SLS yang dikerjakan Anda "
+                    f"({len(allowed_codes)} SLS). Pastikan file yang diupload adalah milik Anda."
+                ),
+            }, status_code=400)
+
+        file_source = "pdf" if ext == ".pdf" else "excel"
+        mime = "application/pdf" if ext == ".pdf" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        drive_name = f"Matching_{cat.capitalize()}_{report_date}_{user['nama_petugas'].replace(' ', '_')}{ext}"
+        drive_url = push_file_to_drive(temp_path, drive_name, mime, f"File_Matching_{cat.capitalize()}")
+
+        incomplete = is_matching_rows_incomplete(filtered_rows)
+        updates[f"{cat}_json"] = json.dumps(filtered_rows)
+        updates[f"{cat}_source"] = file_source
+        updates[f"{cat}_excel_confirmed"] = 0 if incomplete else 1
+        if drive_url:
+            updates[f"{cat}_drive_url"] = drive_url
+        filter_info = f", {len(filtered_rows)} SLS sesuai tugas" + (f" ({excluded_count} SLS lain disaring)" if excluded_count > 0 else "") if allowed_codes else ""
+        uploaded_summary.append(
+            f"{cat.capitalize()} ({file_source.upper()}{filter_info}{' — Belum Lengkap' if incomplete else ''})"
+        )
+
+    issues_list = [
+        {"problem": p, "solution": s}
+        for p, s in zip(problems, solutions) if p.strip() or s.strip()
+    ]
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    conn = get_db()
+    conn.execute("""
+        INSERT INTO daily_admin (user_id, report_date, issues_json, updated_at)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id, report_date) DO UPDATE SET
+            issues_json=excluded.issues_json,
+            updated_at=excluded.updated_at
+    """, (user["id"], report_date, json.dumps(issues_list), now_str))
+
+    for col, val in updates.items():
+        if val is not None:
+            conn.execute(f"UPDATE daily_admin SET {col} = ? WHERE user_id = ? AND report_date = ?", (val, user["id"], report_date))
+
+    conn.commit()
+    conn.close()
+
+    has_incomplete = any("Belum Lengkap" in s for s in uploaded_summary)
+    extra_note = " Ada data yang belum lengkap sesuai Lampiran 3 — silakan lengkapi & konfirmasi lewat modal isian." if has_incomplete else ""
+    return JSONResponse({
+        "status": "success",
+        "has_incomplete": has_incomplete,
+        "message": f"Data ({', '.join(uploaded_summary)}) berhasil diparsing, disimpan ke DB & Drive!{extra_note}"
+    })
+
+
+@app.get("/api/daily-matching-rows")
+async def get_daily_matching_rows(
+    report_date: str,
+    category: str,
+    target_user_id: Optional[int] = None,
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    cat = category.strip().lower()
+    if cat not in ("usaha", "individu", "keluarga"):
+        raise HTTPException(status_code=400, detail="Kategori tidak valid")
+
+    uid = target_user_id if (target_user_id and user["role"] == "admin") else user["id"]
+    conn = get_db()
+    row = conn.execute(
+        f"SELECT {cat}_json, {cat}_source, {cat}_excel_confirmed, {cat}_drive_url FROM daily_admin WHERE user_id = ? AND report_date = ?",
+        (uid, report_date)
+    ).fetchone()
+    u_row = conn.execute("SELECT sls_dikerjakan FROM users WHERE id = ?", (uid,)).fetchone()
+    conn.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="Data tanggal tersebut tidak ditemukan")
+
+    try:
+        items = json.loads(row[f"{cat}_json"] or "[]")
+    except Exception:
+        items = []
+    allowed_sls = extract_sls_codes(u_row["sls_dikerjakan"] if u_row else "")
+    return JSONResponse({
+        "status": "success",
+        "report_date": report_date,
+        "tanggal_indo": format_tgl_indo(report_date),
+        "category": cat,
+        "source": row[f"{cat}_source"] or "",
+        "confirmed": bool(row[f"{cat}_excel_confirmed"]),
+        "drive_url": row[f"{cat}_drive_url"] or "",
+        "allowed_sls": allowed_sls,
+        "rows": items,
+    })
+
+
+@app.post("/api/save-excel-confirmation")
+async def save_excel_confirmation(
+    request: Request,
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    payload = await request.json()
+    report_date = str(payload.get("report_date") or "").strip()
+    cat = str(payload.get("category") or "").strip().lower()
+    raw_rows = payload.get("rows")
+    mark_confirmed = bool(payload.get("mark_confirmed", True))
+    target_user_id = payload.get("target_user_id")
+
+    if cat not in ("usaha", "individu", "keluarga"):
+        raise HTTPException(status_code=400, detail="Kategori tidak valid")
+    if not report_date:
+        raise HTTPException(status_code=400, detail="Tanggal wajib diisi")
+    if not isinstance(raw_rows, list) or len(raw_rows) == 0:
+        raise HTTPException(status_code=400, detail="Minimal harus ada 1 baris SubSLS")
+
+    uid = int(target_user_id) if (target_user_id and user["role"] == "admin") else user["id"]
+    pct = lambda v, b: f"{round(v / b * 100, 2)}%" if b else "0%"
+
+    conn = get_db()
+    u_row = conn.execute("SELECT sls_dikerjakan FROM users WHERE id = ?", (uid,)).fetchone()
+    allowed_sls = set(extract_sls_codes(u_row["sls_dikerjakan"] if u_row else ""))
+
+    cleaned_rows = []
+    for item in raw_rows:
+        wilayah = str(item.get("wilayah") or "").strip()
+        if not wilayah:
+            continue
+        if allowed_sls:
+            code = extract_row_sls_code(wilayah)
+            if code not in allowed_sls:
+                conn.close()
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"SubSLS '{wilayah}' tidak termasuk dalam daftar SLS yang dikerjakan user ini."
+                )
+        target = _safe_int(item.get("target"))
+        match_qty = _safe_int(item.get("match_qty"))
+        mungkin_qty = _safe_int(item.get("mungkin_qty"))
+        pes_qty = _safe_int(item.get("pes_qty"))
+        se_qty = _safe_int(item.get("se_qty"))
+        belum_qty = _safe_int(item.get("belum_qty"))
+        app_qty = _safe_int(item.get("app_qty"))
+        rej_qty = _safe_int(item.get("rej_qty"))
+        target_subsls = _safe_int(item.get("target_subsls"))
+        selesai_qty = _safe_int(item.get("selesai_qty"))
+        belum_subsls_qty = _safe_int(item.get("belum_subsls_qty"))
+
+        cleaned_rows.append({
+            "wilayah": wilayah,
+            "target": target,
+            "match_qty": match_qty, "match_pct": pct(match_qty, target),
+            "mungkin_qty": mungkin_qty, "mungkin_pct": pct(mungkin_qty, target),
+            "pes_qty": pes_qty, "pes_pct": pct(pes_qty, target),
+            "se_qty": se_qty, "se_pct": pct(se_qty, target),
+            "belum_qty": belum_qty, "belum_pct": pct(belum_qty, target),
+            "app_qty": app_qty, "app_pct": pct(app_qty, target),
+            "rej_qty": rej_qty, "rej_pct": pct(rej_qty, target),
+            "target_subsls": target_subsls,
+            "selesai_qty": selesai_qty, "selesai_pct": pct(selesai_qty, target_subsls),
+            "belum_subsls_qty": belum_subsls_qty, "belum_subsls_pct": pct(belum_subsls_qty, target_subsls),
+        })
+
+    if not cleaned_rows:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Minimal harus ada 1 baris SubSLS yang valid")
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    existing = conn.execute(
+        f"SELECT id, {cat}_excel_confirmed FROM daily_admin WHERE user_id = ? AND report_date = ?",
+        (uid, report_date)
+    ).fetchone()
+    if not existing:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Data tanggal tersebut tidak ditemukan")
+
+    new_conf = 1 if mark_confirmed else int(existing[f"{cat}_excel_confirmed"] or 0)
+    conn.execute(
+        f"UPDATE daily_admin SET {cat}_json = ?, {cat}_excel_confirmed = ?, updated_at = ? WHERE id = ?",
+        (json.dumps(cleaned_rows), new_conf, now_str, existing["id"])
+    )
+    conn.commit()
+    conn.close()
+
+    msg = (
+        f"Isian Excel {cat.capitalize()} tanggal {report_date} berhasil disimpan & dikonfirmasi!"
+        if mark_confirmed
+        else f"Perubahan baris {cat.capitalize()} tanggal {report_date} berhasil disimpan."
+    )
+    return JSONResponse({"status": "success", "confirmed": bool(new_conf), "message": msg})
+
+
+@app.post("/api/delete-daily-file")
+async def delete_daily_file(
+    report_date: str = Form(...),
+    item_type: str = Form(...),
+    target_user_id: Optional[int] = Form(None),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    itype = item_type.strip().lower()
+    if itype not in ("foto", "usaha", "individu", "keluarga"):
+        raise HTTPException(status_code=400, detail="Jenis file tidak valid")
+
+    uid = target_user_id if (target_user_id and user["role"] == "admin") else user["id"]
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    row = conn.execute(
+        "SELECT id, foto_local_path FROM daily_admin WHERE user_id = ? AND report_date = ?",
+        (uid, report_date)
+    ).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Data tanggal tersebut tidak ditemukan")
+
+    if itype == "foto":
+        local_path = row["foto_local_path"]
+        if local_path and os.path.exists(local_path):
+            try:
+                os.remove(local_path)
+            except OSError:
+                pass
+        conn.execute(
+            "UPDATE daily_admin SET foto_local_path = NULL, foto_drive_url = NULL, foto_caption = NULL, updated_at = ? WHERE id = ?",
+            (now_str, row["id"])
+        )
+        label = "Foto Dokumentasi"
+    else:
+        conn.execute(
+            f"UPDATE daily_admin SET {itype}_json = NULL, {itype}_drive_url = NULL, {itype}_source = NULL, {itype}_excel_confirmed = 0, updated_at = ? WHERE id = ?",
+            (now_str, row["id"])
+        )
+        label = f"File Matching {itype.capitalize()}"
+
+    conn.commit()
+    conn.close()
+    return JSONResponse({"status": "success", "message": f"{label} tanggal {report_date} berhasil dihapus."})
+
+
+@app.post("/api/confirm-excel")
+async def confirm_excel_entry(
+    report_date: str = Form(...),
+    category: str = Form(...),
+    confirmed: int = Form(1),
+    target_user_id: Optional[int] = Form(None),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    cat = category.strip().lower()
+    if cat not in ("usaha", "individu", "keluarga"):
+        raise HTTPException(status_code=400, detail="Kategori tidak valid")
+
+    uid = target_user_id if (target_user_id and user["role"] == "admin") else user["id"]
+    conf_val = 1 if int(confirmed) else 0
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    conn = get_db()
+    row = conn.execute(
+        f"SELECT id, {cat}_json, {cat}_source FROM daily_admin WHERE user_id = ? AND report_date = ?",
+        (uid, report_date)
+    ).fetchone()
+    if not row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Data tanggal tersebut tidak ditemukan")
+
+    conn.execute(
+        f"UPDATE daily_admin SET {cat}_excel_confirmed = ?, updated_at = ? WHERE id = ?",
+        (conf_val, now_str, row["id"])
+    )
+    conn.commit()
+    conn.close()
+
+    status_label = "dikonfirmasi" if conf_val else "dibatalkan konfirmasinya"
+    return JSONResponse({
+        "status": "success",
+        "confirmed": bool(conf_val),
+        "message": f"Isian {cat.capitalize()} tanggal {report_date} berhasil {status_label}."
+    })
+
+
+@app.post("/api/update-profile")
+async def update_profile(
+    nama_petugas: str = Form(...),
+    new_password: str = Form(""),
+    provinsi: str = Form(...),
+    kabupaten_kota: str = Form(...),
+    waktu_pelaksanaan: str = Form(...),
+    tembusan: str = Form(""),
+    gas_url: str = Form(""),
+    drive_folder_url: str = Form(""),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    user = get_current_user(session_token)
+    if not user:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    conn = get_db()
+    if new_password.strip():
+        conn.execute("""
+            UPDATE users SET nama_petugas=?, password_hash=?, provinsi=?, kabupaten_kota=?, waktu_pelaksanaan=?, tembusan=?
+            WHERE id=?
+        """, (nama_petugas, hash_password(new_password), provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan, user["id"]))
+    else:
+        conn.execute("""
+            UPDATE users SET nama_petugas=?, provinsi=?, kabupaten_kota=?, waktu_pelaksanaan=?, tembusan=?
+            WHERE id=?
+        """, (nama_petugas, provinsi, kabupaten_kota, waktu_pelaksanaan, tembusan, user["id"]))
+
+    if gas_url.strip():
+        conn.execute("UPDATE app_settings SET value=? WHERE key='gas_url'", (gas_url.strip(),))
+    if drive_folder_url.strip():
+        conn.execute("UPDATE app_settings SET value=? WHERE key='drive_folder_url'", (drive_folder_url.strip(),))
+    conn.commit()
+    conn.close()
+    return RedirectResponse(url="/dashboard?tab=profil&saved=1", status_code=302)
+
+
+# ==========================================
+# 8. GENERATE LAPORAN .DOCX KUMULATIF
+# ==========================================
+def set_cell_text(cell, text: str, font_size: int = 8):
+    cell.text = ""
+    p = cell.paragraphs[0]
+    run = p.add_run(str(text))
+    run.font.size = Pt(font_size)
+
+
+def aggregate_rows(rows: list[dict]) -> dict:
+    t_target = sum(r.get("target", 0) for r in rows)
+    t_match = sum(r.get("match_qty", 0) for r in rows)
+    t_mungkin = sum(r.get("mungkin_qty", 0) for r in rows)
+    t_pes = sum(r.get("pes_qty", 0) for r in rows)
+    t_se = sum(r.get("se_qty", 0) for r in rows)
+    t_belum = sum(r.get("belum_qty", 0) for r in rows)
+    t_app = sum(r.get("app_qty", 0) for r in rows)
+    t_rej = sum(r.get("rej_qty", 0) for r in rows)
+    t_subsls = sum(r.get("target_subsls", 0) for r in rows)
+    t_selesai = sum(r.get("selesai_qty", 0) for r in rows)
+    t_belum_sub = sum(r.get("belum_subsls_qty", 0) for r in rows)
+    pct = lambda v, b: f"{round(v / b * 100, 2)}%" if b else "0%"
+
+    return {
+        "wilayah": f"Total ({t_subsls} SubSLS)",
+        "target": t_target,
+        "match_qty": t_match, "match_pct": pct(t_match, t_target),
+        "mungkin_qty": t_mungkin, "mungkin_pct": pct(t_mungkin, t_target),
+        "pes_qty": t_pes, "pes_pct": pct(t_pes, t_target),
+        "se_qty": t_se, "se_pct": pct(t_se, t_target),
+        "belum_qty": t_belum, "belum_pct": pct(t_belum, t_target),
+        "app_qty": t_app, "app_pct": pct(t_app, t_target),
+        "rej_qty": t_rej, "rej_pct": pct(t_rej, t_target),
+        "target_subsls": t_subsls,
+        "selesai_qty": t_selesai, "selesai_pct": pct(t_selesai, t_subsls),
+        "belum_subsls_qty": t_belum_sub, "belum_subsls_pct": pct(t_belum_sub, t_subsls),
+    }
+
+
+@app.post("/api/generate-docx")
+async def generate_docx_endpoint(
+    mode_tabel: str = Form("detail"),
+    push_drive: bool = Form(True),
+    target_user_id: Optional[int] = Form(None),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    current = get_current_user(session_token)
+    if not current:
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    conn = get_db()
+    if target_user_id and current["role"] == "admin":
+        target_row = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+        if not target_row:
+            conn.close()
+            raise HTTPException(status_code=404, detail="User tidak ditemukan")
+        user = dict(target_row)
+    else:
+        user = current
+
+    history = [dict(r) for r in conn.execute(
+        "SELECT * FROM daily_admin WHERE user_id = ? ORDER BY report_date ASC", (user["id"],)
+    ).fetchall()]
+    conn.close()
+
+    doc = Document(TEMPLATE_DOCX)
+    last_date_str = history[-1]["report_date"] if history else "2026-12-31"
+    tgl_indo = format_tgl_indo(last_date_str)
+
+    doc.paragraphs[4].text = f"Perihal \t:\tLaporan Petugas Matching PES SE2026\t\t\t{user['kabupaten_kota']}, {tgl_indo}"
+    doc.paragraphs[8].text = f"Kepala BPS Provinsi {user['provinsi']}"
+    doc.paragraphs[13].text = f"Nama\t: {user['nama_petugas']}"
+    doc.paragraphs[14].text = f"Waktu Pelaksanaan\t\t: {user['waktu_pelaksanaan']}"
+    doc.paragraphs[27].text = f"({user['nama_petugas']})"
+    doc.paragraphs[30].text = user["tembusan"] or "-"
+
+    doc.paragraphs[42].text = f"PROVINSI {user['provinsi'].upper()}"
+    doc.paragraphs[45].text = f"{user['kabupaten_kota']}, {tgl_indo}"
+    doc.paragraphs[51].text = f"({user['nama_petugas']})"
+
+    # Lampiran 2
+    t_issues = doc.tables[1]
+    while len(t_issues.rows) > 3:
+        t_issues._tbl.remove(t_issues.rows[-1]._tr)
+    no_idx = 1
+    for h in history:
+        for item in json.loads(h.get("issues_json") or "[]"):
+            r = t_issues.add_row()
+            set_cell_text(r.cells[0], no_idx, 10)
+            set_cell_text(r.cells[1], f"[{format_tgl_indo(h['report_date'])}] {item.get('problem', '')}", 10)
+            set_cell_text(r.cells[2], item.get("solution", ""), 10)
+            no_idx += 1
+
+    # Lampiran 3
+    mapping = [("usaha_json", 2, 3), ("individu_json", 4, 5), ("keluarga_json", 6, 7)]
+    for col_name, t_det_idx, t_sub_idx in mapping:
+        t_det = doc.tables[t_det_idx]
+        t_sub = doc.tables[t_sub_idx]
+        while len(t_det.rows) > 2:
+            t_det._tbl.remove(t_det.rows[-1]._tr)
+        while len(t_sub.rows) > 2:
+            t_sub._tbl.remove(t_sub.rows[-1]._tr)
+
+        for h in history:
+            rows = json.loads(h.get(col_name) or "[]")
+            if not rows:
+                continue
+            tgl_h = format_tgl_indo(h["report_date"])
+            display_rows = [aggregate_rows(rows)] if mode_tabel == "rekap" else rows
+            for r in display_rows:
+                nr = t_det.add_row()
+                vals = [
+                    tgl_h, r["wilayah"], r["target"],
+                    r["match_qty"], r["match_pct"], r["mungkin_qty"], r["mungkin_pct"],
+                    r["pes_qty"], r["pes_pct"], r["se_qty"], r["se_pct"],
+                    r["belum_qty"], r["belum_pct"], r["app_qty"], r["app_pct"],
+                    r["rej_qty"], r["rej_pct"]
+                ]
+                for idx, v in enumerate(vals):
+                    set_cell_text(nr.cells[idx], v, 8)
+
+            agg = aggregate_rows(rows)
+            sr = t_sub.add_row()
+            for idx, v in enumerate([tgl_h, agg["target_subsls"], agg["selesai_qty"], agg["selesai_pct"], agg["belum_subsls_qty"], agg["belum_subsls_pct"]]):
+                set_cell_text(sr.cells[idx], v, 9)
+
+    # Lampiran 5
+    for h in history:
+        p_path = h.get("foto_local_path")
+        if p_path and os.path.exists(p_path):
+            p_img = doc.add_paragraph()
+            p_img.add_run().add_picture(p_path, width=Inches(4.3))
+            p_cap = doc.add_paragraph(f"[{format_tgl_indo(h['report_date'])}] {h.get('foto_caption') or ''}")
+            p_cap.runs[0].italic = True
+
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", user["nama_petugas"])
+    out_filename = f"Laporan_Matching_PES_SE2026_{safe_name}.docx"
+    out_path = os.path.join(GENERATED_DIR, out_filename)
+    doc.save(out_path)
+
+    drive_url = ""
+    if push_drive:
+        drive_url = push_file_to_drive(
+            out_path, out_filename,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "Laporan_DOCX_Final"
+        )
+
+    return JSONResponse({
+        "status": "success",
+        "filename": out_filename,
+        "download_url": f"/download-docx/{out_filename}",
+        "drive_url": drive_url
+    })
+
+
+@app.get("/download-docx/{filename}")
+async def download_docx(filename: str, session_token: Optional[str] = Cookie(default=None)):
+    if not get_current_user(session_token):
+        raise HTTPException(status_code=401, detail="Unauthorized")
+    path = os.path.join(GENERATED_DIR, os.path.basename(filename))
+    if not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="File tidak ditemukan")
+    return FileResponse(path, filename=os.path.basename(filename))

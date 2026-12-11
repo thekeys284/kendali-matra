@@ -1,0 +1,13 @@
+services:
+  kendali-mitra:
+    build: .
+    image: kendali-mitra:latest
+    container_name: kendali-mitra
+    restart: unless-stopped
+    ports:
+      - "${APP_PORT:-8000}:8000"
+    environment:
+      - TZ=Asia/Jakarta
+      - DATA_DIR=/app/data
+    volumes:
+      - ./data:/app/data

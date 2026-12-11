@@ -1,0 +1,1192 @@
+<!DOCTYPE html>
+<html lang="id">
+<head>
+  <meta charset="UTF-8">
+  <title>Administrasi Petugas Matching PES SE2026</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">
+  <style>
+    body { background-color: #f4f6f9; }
+    .sidebar { min-height: 100vh; width: 250px; background: #14532d; color: #fff; }
+    .sidebar .nav-link { color: #d1fae5; border-radius: 8px; margin-bottom: 6px; padding: 10px 14px; }
+    .sidebar .nav-link.active, .sidebar .nav-link:hover { background: #16a34a; color: #fff; font-weight: 600; }
+    .grid-card { height: 100%; border-top: 4px solid #16a34a; }
+    .upload-overlay {
+      position: fixed; inset: 0; z-index: 2050;
+      background: rgba(15, 23, 42, 0.55); backdrop-filter: blur(2px);
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .upload-overlay.show { display: flex; }
+    .table-lampiran th {
+      vertical-align: middle;
+      text-align: center;
+      font-size: 11.5px;
+      background-color: #f1f5f9;
+      white-space: nowrap;
+    }
+    .table-lampiran td {
+      font-size: 12px;
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    .table-lampiran td.col-subsls {
+      white-space: normal;
+      min-width: 190px;
+    }
+  </style>
+</head>
+<body>
+<div class="d-flex">
+  <!-- SIDEBAR -->
+  <div class="sidebar p-3 d-flex flex-column justify-content-between">
+    <div>
+      <div class="mb-4 px-2">
+        <div class="fw-bold fs-5">PES SE2026</div>
+        <div class="small text-light opacity-75">{{ user.nama_petugas }}</div>
+      </div>
+      <nav class="nav flex-column">
+        <a class="nav-link {% if active_tab == 'input' %}active{% endif %}" href="/dashboard?tab=input">
+          <i class="bi bi-pencil-square me-2"></i> Input Administrasi
+        </a>
+        <a class="nav-link {% if active_tab == 'laporan' %}active{% endif %}" href="/dashboard?tab=laporan">
+          <i class="bi bi-table me-2"></i> Laporan & Rekap
+        </a>
+        <a class="nav-link {% if active_tab == 'progress' %}active{% endif %}" href="/dashboard?tab=progress">
+          <i class="bi bi-bar-chart-steps me-2"></i> Progress Harian Clerical Review
+        </a>
+        <a class="nav-link {% if active_tab == 'profil' %}active{% endif %}" href="/dashboard?tab=profil">
+          <i class="bi bi-person-gear me-2"></i> Profil & Drive
+        </a>
+        {% if user.role == 'admin' %}
+        <hr class="border-light opacity-25">
+        <a class="nav-link text-warning" href="/admin">
+          <i class="bi bi-shield-lock me-2"></i> Kembali ke Panel Admin
+        </a>
+        {% endif %}
+      </nav>
+    </div>
+    <div>
+      <a href="/logout" class="btn btn-outline-light btn-sm w-100"><i class="bi bi-box-arrow-left me-1"></i> Keluar</a>
+    </div>
+  </div>
+
+  <!-- MAIN CONTENT -->
+  <div class="flex-grow-1 p-4">
+
+    <!-- ============================================================ -->
+    <!-- MENU 1: INPUT ADMINISTRASI (GRID 3 KOLOM: ABSEN | FOTO | FILE) -->
+    <!-- ============================================================ -->
+    {% if active_tab == 'input' %}
+    <div class="d-flex justify-content-between align-items-center mb-3">
+      <div>
+        <h4 class="fw-bold mb-0">{% if is_edit_mode %}Edit Administrasi Tanggal {{ target_date }}{% else %}Input Administrasi Harian{% endif %}</h4>
+        <span class="text-muted small">Isi presensi, upload foto, dan upload 3 file matching secara terpisah per kotak.</span>
+      </div>
+      <div class="d-flex align-items-center gap-2">
+        <label class="fw-semibold small mb-0">Tanggal:</label>
+        <input type="date" id="globalDate" class="form-control form-control-sm" value="{{ target_date }}" min="2026-12-09" max="2026-12-31"
+               onchange="window.location.href='/dashboard?tab=input&edit_date=' + this.value">
+      </div>
+    </div>
+
+    <div class="row g-3">
+      <!-- GRID 1 (KIRI): PRESENSI -->
+      <div class="col-lg-4">
+        <div class="card shadow-sm grid-card">
+          <div class="card-body d-flex flex-column justify-content-between">
+            <div>
+              <h6 class="fw-bold text-success mb-3"><i class="bi bi-calendar-check me-1"></i> 1. Presensi Harian</h6>
+              {% if day_data.presensi_status %}
+              <div class="alert alert-success py-1 px-2 small">
+                Tersimpan: <strong>{{ day_data.presensi_status }}</strong> ({{ day_data.presensi_jam }})
+              </div>
+              {% endif %}
+              <form id="formPresensi">
+                <div class="mb-3">
+                  <label class="form-label small fw-semibold">Status Kehadiran</label>
+                  <select name="presensi_status" class="form-select" required>
+                    <option value="Hadir" {% if day_data.presensi_status == 'Hadir' %}selected{% endif %}>Hadir</option>
+                    <option value="Tugas Luar" {% if day_data.presensi_status == 'Tugas Luar' %}selected{% endif %}>Tugas Luar</option>
+                    <option value="Izin / Sakit" {% if day_data.presensi_status == 'Izin / Sakit' %}selected{% endif %}>Izin / Sakit</option>
+                  </select>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label small fw-semibold">Catatan Kegiatan</label>
+                  <textarea name="presensi_catatan" class="form-control" rows="3" placeholder="Contoh: Matching clerical SubSLS...">{{ day_data.presensi_catatan or '' }}</textarea>
+                </div>
+              </form>
+            </div>
+            <button type="button" onclick="submitPresensi()" class="btn btn-success w-100 fw-semibold">
+              <i class="bi bi-save me-1"></i> Simpan Presensi
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- GRID 2 (TENGAH): UPLOAD FOTO -->
+      <div class="col-lg-4">
+        <div class="card shadow-sm grid-card">
+          <div class="card-body d-flex flex-column justify-content-between">
+            <div>
+              <h6 class="fw-bold text-success mb-3"><i class="bi bi-camera me-1"></i> 2. Foto Dokumentasi</h6>
+              {% if day_data.foto_local_path or day_data.foto_drive_url %}
+              <div class="alert alert-success py-2 px-2 small d-flex justify-content-between align-items-center gap-2">
+                <div>
+                  <i class="bi bi-check-circle-fill me-1"></i> Foto sudah terunggah.
+                  {% if day_data.foto_drive_url %}
+                    <a href="{{ day_data.foto_drive_url }}" target="_blank" class="fw-bold d-block mt-1">
+                      <i class="bi bi-link-45deg"></i> Lihat Foto di Drive
+                    </a>
+                  {% endif %}
+                </div>
+                <button type="button" class="btn btn-outline-danger btn-sm py-0 px-2" title="Hapus Foto" onclick="deleteDailyFile('{{ target_date }}', 'foto')">
+                  <i class="bi bi-trash"></i> Hapus
+                </button>
+              </div>
+              {% endif %}
+              <form id="formFoto">
+                <div class="mb-3">
+                  <label class="form-label small fw-semibold">Pilih Foto Kegiatan</label>
+                  <input type="file" name="photo" class="form-control" accept="image/*" required>
+                  <div class="form-text small">Foto otomatis dikompres & masuk ke Google Drive.</div>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label small fw-semibold">Keterangan Foto</label>
+                  <input type="text" name="foto_caption" class="form-control" value="{{ day_data.foto_caption or '' }}" placeholder="Contoh: Pelaksanaan matching hari ke-1">
+                </div>
+              </form>
+            </div>
+            <button type="button" onclick="submitFoto(this)" class="btn btn-success w-100 fw-semibold">
+              <i class="bi bi-cloud-upload me-1"></i> Simpan Foto
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- GRID 3 (KANAN): UPLOAD 3 FILE MATCHING (EXCEL / PDF) -->
+      <div class="col-lg-4">
+        <div class="card shadow-sm grid-card">
+          <div class="card-body d-flex flex-column justify-content-between">
+            <div>
+              <h6 class="fw-bold text-success mb-2"><i class="bi bi-file-earmark-spreadsheet me-1"></i> 3. Upload File Matching (3 Jenis)</h6>
+              {% if user_sls_codes %}
+              <div class="alert alert-info py-1 px-2 small mb-2">
+                <i class="bi bi-funnel me-1"></i> Filter aktif: <strong>{{ user_sls_codes|length }} SLS tugas Anda</strong>. Hanya data SLS milik Anda yang masuk ke database.
+              </div>
+              {% endif %}
+              <div class="mb-3">
+                <div class="small fw-semibold text-muted mb-1">File Terupload Tanggal {{ target_date }}:</div>
+                <div class="list-group list-group-flush border rounded small">
+                  {% for cat_key, cat_label in [('usaha', 'Usaha'), ('keluarga', 'Keluarga'), ('individu', 'Individu')] %}
+                    {% set has_cat = day_data[cat_key ~ '_json'] %}
+                    {% set src = day_data[cat_key ~ '_source'] %}
+                    {% set needs_conf = day_data[cat_key ~ '_needs_confirm'] %}
+                    {% set durl = day_data[cat_key ~ '_drive_url'] %}
+                    <div class="list-group-item py-1 px-2 d-flex flex-wrap justify-content-between align-items-center gap-1">
+                      <div>
+                        <span class="fw-semibold">{{ cat_label }}:</span>
+                        {% if has_cat %}
+                          {% if src == 'pdf' %}
+                            <span class="badge bg-danger-subtle text-danger border border-danger-subtle">PDF</span>
+                          {% elif src == 'excel' %}
+                            <span class="badge bg-success-subtle text-success border border-success-subtle">EXCEL</span>
+                          {% else %}
+                            <span class="badge bg-success">Sudah</span>
+                          {% endif %}
+                          {% if needs_conf %}
+                            <span class="badge bg-warning text-dark">Belum Lengkap</span>
+                          {% endif %}
+                          {% if durl %}
+                            <a href="{{ durl }}" target="_blank" class="ms-1 text-decoration-none"><i class="bi bi-link-45deg"></i>Drive</a>
+                          {% endif %}
+                        {% else %}
+                          <span class="badge bg-secondary">Belum</span>
+                        {% endif %}
+                      </div>
+                      {% if has_cat %}
+                      <div class="d-flex gap-1">
+                        {% if needs_conf %}
+                        <button type="button" class="btn btn-warning btn-sm py-0 px-1" style="font-size: 11px;" title="Lengkapi & Konfirmasi Isian Lampiran 3" onclick="openExcelConfirmModal('{{ target_date }}', '{{ cat_key }}')">
+                          <i class="bi bi-pencil-square"></i> Lengkapi & Konfirmasi
+                        </button>
+                        {% endif %}
+                        <button type="button" class="btn btn-outline-danger btn-sm py-0 px-1" style="font-size: 11px;" title="Hapus file {{ cat_label }}" onclick="deleteDailyFile('{{ target_date }}', '{{ cat_key }}')">
+                          <i class="bi bi-trash"></i>
+                        </button>
+                      </div>
+                      {% endif %}
+                    </div>
+                  {% endfor %}
+                </div>
+              </div>
+              <form id="formFiles">
+                <div class="mb-3">
+                  <label class="form-label small fw-semibold">Pilih File (Usaha, Individu, Keluarga)</label>
+                  <input type="file" name="matching_files" class="form-control" accept=".xlsx,.xls,.pdf" multiple required>
+                  <div class="form-text small">Bisa pilih 3 sekaligus atau satu per satu (.xlsx / .pdf).</div>
+                </div>
+                <div class="mb-2">
+                  <label class="form-label small fw-semibold">Kendala & Solusi Hari Ini (Lampiran 2)</label>
+                  <input type="text" name="problems" class="form-control form-control-sm mb-1" placeholder="Permasalahan (opsional)...">
+                  <input type="text" name="solutions" class="form-control form-control-sm" placeholder="Solusi (opsional)...">
+                </div>
+              </form>
+            </div>
+            <button type="button" onclick="submitFiles(this)" class="btn btn-success w-100 fw-semibold">
+              <i class="bi bi-cloud-upload me-1"></i> Simpan File Matching
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- MENU 2: LAPORAN & REKAP (CARDS 9-31 DES + TABEL MONITORING)   -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'laporan' %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Monitoring & Laporan Matching (9 – 31 Desember 2026)</h4>
+        <span class="text-muted small">Rekapitulasi keterisian harian dan cetak laporan kumulatif `.docx`.</span>
+      </div>
+      <div class="d-flex gap-2">
+        <a href="{{ drive_folder_url }}" target="_blank" class="btn btn-outline-primary btn-sm fw-semibold">
+          <i class="bi bi-folder2-open me-1"></i> Buka Folder Google Drive
+        </a>
+        <button type="button" onclick="generateDocx(this)" class="btn btn-success btn-sm fw-semibold">
+          <i class="bi bi-file-earmark-word me-1"></i> Generate & Push .DOCX ke Drive
+        </button>
+      </div>
+    </div>
+
+    <!-- 3 CARDS PERSENTASE KETERISIAN (9 - 31 DESEMBER 2026) -->
+    <div class="row g-3 mb-4">
+      <div class="col-md-4">
+        <div class="card shadow-sm border-0">
+          <div class="card-body">
+            <div class="text-muted small fw-semibold">Keterisian Presensi (9–31 Des)</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-success mb-0">{{ stats.pct_presensi }}%</h3>
+              <span class="small text-muted">{{ stats.cnt_presensi }} / {{ stats.total_days }} hari</span>
+            </div>
+            <div class="progress mt-2" style="height: 6px;">
+              <div class="progress-bar bg-success js-progress" data-width="{{ stats.pct_presensi }}"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-md-4">
+        <div class="card shadow-sm border-0">
+          <div class="card-body">
+            <div class="text-muted small fw-semibold">Keterisian Dokumentasi Foto (9–31 Des)</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-primary mb-0">{{ stats.pct_foto }}%</h3>
+              <span class="small text-muted">{{ stats.cnt_foto }} / {{ stats.total_days }} hari</span>
+            </div>
+            <div class="progress mt-2" style="height: 6px;">
+              <div class="progress-bar bg-primary js-progress" data-width="{{ stats.pct_foto }}"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="col-md-4">
+        <div class="card shadow-sm border-0">
+          <div class="card-body">
+            <div class="text-muted small fw-semibold">Keterisian 3 File Matching (9–31 Des)</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-warning mb-0">{{ stats.pct_file }}%</h3>
+              <span class="small text-muted">{{ stats.cnt_file }} / {{ stats.total_days * 3 }} file</span>
+            </div>
+            <div class="progress mt-2" style="height: 6px;">
+              <div class="progress-bar bg-warning js-progress" data-width="{{ stats.pct_file }}"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TABEL REKAP HARIAN 9 - 31 DESEMBER 2026 -->
+    <div class="card shadow-sm border-0">
+      <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+          <thead class="table-light">
+            <tr>
+              <th>Hari / Tanggal</th>
+              <th>Administrasi Presensi</th>
+              <th>Foto Dokumentasi</th>
+              <th>Administrasi Laporan (Usaha, Keluarga, Individu)</th>
+              <th class="text-end">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in schedule %}
+            <tr>
+              <td class="fw-semibold">{{ row.hari_tanggal }}</td>
+              <td>
+                {% if row.presensi_status %}
+                  <span class="badge bg-success">{{ row.presensi_status }}</span>
+                  <div class="text-muted" style="font-size: 11px;">{{ row.presensi_jam }}</div>
+                {% else %}
+                  <span class="badge bg-danger">Belum Presensi</span>
+                {% endif %}
+              </td>
+              <td>
+                {% if row.has_foto %}
+                  <div class="d-flex align-items-center gap-1">
+                    <span class="badge bg-success">Sudah Upload</span>
+                    <button type="button" class="btn btn-outline-danger btn-sm py-0 px-1" style="font-size: 11px;" title="Hapus Foto" onclick="deleteDailyFile('{{ row.iso_date }}', 'foto')">
+                      <i class="bi bi-trash"></i>
+                    </button>
+                  </div>
+                  {% if row.foto_drive_url %}
+                    <a href="{{ row.foto_drive_url }}" target="_blank" class="d-block mt-1 text-decoration-none">
+                      <i class="bi bi-link-45deg"></i> Buka Foto di Drive
+                    </a>
+                  {% endif %}
+                {% else %}
+                  <span class="badge bg-secondary">Belum Upload</span>
+                {% endif %}
+              </td>
+              <td>
+                <ul class="list-unstyled mb-0">
+                  {% for cat_key, cat_label, has_cat, src, needs_conf, durl in [
+                    ('usaha', 'Usaha', row.has_usaha, row.usaha_source, row.usaha_needs_confirm, row.usaha_drive_url),
+                    ('keluarga', 'Keluarga', row.has_keluarga, row.keluarga_source, row.keluarga_needs_confirm, row.keluarga_drive_url),
+                    ('individu', 'Individu', row.has_individu, row.individu_source, row.individu_needs_confirm, row.individu_drive_url)
+                  ] %}
+                  <li class="mb-1 d-flex flex-wrap align-items-center gap-1">
+                    <span>Laporan Matching {{ cat_label }}:</span>
+                    {% if has_cat %}
+                      <span class="text-success fw-semibold">Sudah</span>
+                      {% if src == 'pdf' %}
+                        <span class="badge bg-danger-subtle text-danger border border-danger-subtle">PDF</span>
+                      {% elif src == 'excel' %}
+                        <span class="badge bg-success-subtle text-success border border-success-subtle">EXCEL</span>
+                      {% endif %}
+                      {% if needs_conf %}
+                        <button type="button" class="btn btn-warning btn-sm py-0 px-2" style="font-size: 11px;" onclick="openExcelConfirmModal('{{ row.iso_date }}', '{{ cat_key }}')">
+                          <i class="bi bi-pencil-square me-1"></i>Lengkapi & Konfirmasi Isian
+                        </button>
+                      {% endif %}
+                      {% if durl %}(<a href="{{ durl }}" target="_blank">Link Drive</a>){% endif %}
+                      <button type="button" class="btn btn-outline-danger btn-sm py-0 px-1" style="font-size: 11px;" title="Hapus file {{ cat_label }}" onclick="deleteDailyFile('{{ row.iso_date }}', '{{ cat_key }}')">
+                        <i class="bi bi-trash"></i>
+                      </button>
+                    {% else %}
+                      <span class="text-danger">Belum</span>
+                    {% endif %}
+                  </li>
+                  {% endfor %}
+                </ul>
+              </td>
+              <td class="text-end">
+                <a href="/dashboard?tab=input&edit_date={{ row.iso_date }}" class="btn btn-sm btn-outline-success">
+                  <i class="bi bi-pencil"></i> Edit Administrasi
+                </a>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- MENU 2B: PROGRESS HARIAN CLERICAL REVIEW (LAMPIRAN 3)        -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'progress' %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Progress Harian Clerical Review</h4>
+        <span class="text-muted small">Rekap otomatis hasil konversi file PDF & Excel sesuai format tabel Lampiran 3 Laporan Matching Clerical.</span>
+      </div>
+      <div class="d-flex gap-2">
+        <a href="/dashboard?tab=input" class="btn btn-outline-success btn-sm fw-semibold">
+          <i class="bi bi-cloud-upload me-1"></i> Upload File Matching
+        </a>
+        <a href="/api/export-clerical-excel?mode={{ view_mode }}{% if filter_date %}&filter_date={{ filter_date }}{% endif %}" class="btn btn-success btn-sm fw-semibold">
+          <i class="bi bi-file-earmark-excel me-1"></i> Export Excel
+        </a>
+      </div>
+    </div>
+
+    <!-- FILTER BAR -->
+    <div class="card shadow-sm border-0 mb-4">
+      <div class="card-body py-2 px-3">
+        <form method="GET" action="/dashboard" class="row g-2 align-items-end">
+          <input type="hidden" name="tab" value="progress">
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Filter Tanggal</label>
+            <select name="filter_date" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Tanggal ({{ clerical_dates|length }} hari terisi) --</option>
+              {% for dt in clerical_dates %}
+              <option value="{{ dt.iso_date }}" {% if filter_date == dt.iso_date %}selected{% endif %}>{{ dt.label }} ({{ dt.iso_date }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Mode Tampilan Tabel</label>
+            <select name="mode" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="detail" {% if view_mode == 'detail' %}selected{% endif %}>Detail per SubSLS (Sesuai Lampiran)</option>
+              <option value="rekap" {% if view_mode == 'rekap' %}selected{% endif %}>Rekap Total per Tanggal</option>
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Jenis Data</label>
+            <select name="jenis" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="semua" {% if jenis_filter == 'semua' %}selected{% endif %}>Semua (Usaha, Individu, Keluarga)</option>
+              <option value="usaha" {% if jenis_filter == 'usaha' %}selected{% endif %}>Matching Clerical Usaha</option>
+              <option value="individu" {% if jenis_filter == 'individu' %}selected{% endif %}>Matching Clerical Individu</option>
+              <option value="keluarga" {% if jenis_filter == 'keluarga' %}selected{% endif %}>Matching Clerical Keluarga</option>
+            </select>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    {% for sec in clerical_sections %}
+      {% if jenis_filter == 'semua' or jenis_filter == sec.key %}
+      <div class="card shadow-sm border-0 mb-4">
+        <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center">
+          <h6 class="fw-bold text-success mb-0">
+            <i class="bi bi-table me-1"></i> {{ sec.title }}
+          </h6>
+          <span class="badge {% if sec.date_count > 0 %}bg-success{% else %}bg-secondary{% endif %}">
+            {{ sec.date_count }} Hari Terdata
+          </span>
+        </div>
+        <div class="card-body p-3">
+          {% if sec.incomplete_dates %}
+          <div class="alert alert-warning border-warning-subtle py-2 px-3 small mb-3">
+            <div class="fw-semibold mb-1"><i class="bi bi-exclamation-triangle me-1"></i> Data belum lengkap sesuai tabel Lampiran 3 — silakan lengkapi rincian Match / PES / SE / Approved / Rejected:</div>
+            <div class="d-flex flex-wrap gap-2 align-items-center">
+              {% for ed in sec.incomplete_dates %}
+                <button type="button" class="btn btn-sm btn-warning fw-semibold py-0 px-2" onclick="openExcelConfirmModal('{{ ed.report_date }}', '{{ sec.key }}')">
+                  <i class="bi bi-pencil-square me-1"></i>Lengkapi & Konfirmasi Isian ({{ ed.tanggal_indo }} • {{ ed.source|upper }})
+                </button>
+              {% endfor %}
+            </div>
+          </div>
+          {% endif %}
+          <!-- TABEL 1: DETAIL MATCHING CLERICAL (LAMPIRAN 3) -->
+          <div class="table-responsive mb-3">
+            <table class="table table-bordered table-hover table-sm table-lampiran mb-0">
+              <thead>
+                <tr>
+                  <th rowspan="2">Tanggal</th>
+                  <th rowspan="2">SubSLS</th>
+                  <th rowspan="2">{{ sec.target_label }}</th>
+                  <th colspan="2">Match</th>
+                  <th colspan="2">Mungkin Match</th>
+                  <th colspan="2">Hanya ada di PES</th>
+                  <th colspan="2">Hanya ada di SE</th>
+                  <th colspan="2">Belum Clerical</th>
+                  <th colspan="2">Approved</th>
+                  <th colspan="2">Rejected</th>
+                </tr>
+                <tr>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for r in sec.detail_rows %}
+                <tr class="{% if r.is_total %}table-success fw-semibold{% endif %}">
+                  <td>
+                    {{ r.tanggal_indo }}
+                    {% if r.file_source == 'pdf' %}
+                      <span class="badge bg-danger-subtle text-danger border border-danger-subtle ms-1" style="font-size: 10px;">PDF</span>
+                    {% elif r.file_source == 'excel' %}
+                      <span class="badge bg-success-subtle text-success border border-success-subtle ms-1" style="font-size: 10px;">EXCEL</span>
+                    {% endif %}
+                  </td>
+                  <td class="col-subsls">{{ r.wilayah }}</td>
+                  <td class="text-end">{{ r.target }}</td>
+                  <td class="text-end">{{ r.match_qty }}</td>
+                  <td class="text-end">{{ r.match_pct }}</td>
+                  <td class="text-end">{{ r.mungkin_qty }}</td>
+                  <td class="text-end">{{ r.mungkin_pct }}</td>
+                  <td class="text-end">{{ r.pes_qty }}</td>
+                  <td class="text-end">{{ r.pes_pct }}</td>
+                  <td class="text-end">{{ r.se_qty }}</td>
+                  <td class="text-end">{{ r.se_pct }}</td>
+                  <td class="text-end">{{ r.belum_qty }}</td>
+                  <td class="text-end">{{ r.belum_pct }}</td>
+                  <td class="text-end">{{ r.app_qty }}</td>
+                  <td class="text-end">{{ r.app_pct }}</td>
+                  <td class="text-end">{{ r.rej_qty }}</td>
+                  <td class="text-end">{{ r.rej_pct }}</td>
+                </tr>
+                {% else %}
+                <tr>
+                  <td colspan="17" class="text-center text-muted py-3">
+                    Belum ada data hasil konversi PDF/Excel untuk <strong>{{ sec.title }}</strong>{% if filter_date %} pada tanggal {{ filter_date }}{% endif %}.
+                  </td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+
+          <!-- TABEL 2: RINGKASAN SUBSLS (LAMPIRAN 3) -->
+          <div class="small fw-semibold text-muted mb-1">Ringkasan Penyelesaian SubSLS — {{ sec.title }}</div>
+          <div class="table-responsive" style="max-width: 720px;">
+            <table class="table table-bordered table-sm table-lampiran mb-0">
+              <thead>
+                <tr>
+                  <th rowspan="2">Tanggal</th>
+                  <th rowspan="2">Target SubSLS</th>
+                  <th colspan="2">Selesai Clerical</th>
+                  <th colspan="2">Belum Selesai</th>
+                </tr>
+                <tr>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for s in sec.subsls_rows %}
+                <tr>
+                  <td>{{ s.tanggal_indo }}</td>
+                  <td class="text-end fw-semibold">{{ s.target_subsls }}</td>
+                  <td class="text-end text-success fw-semibold">{{ s.selesai_qty }}</td>
+                  <td class="text-end text-success">{{ s.selesai_pct }}</td>
+                  <td class="text-end text-danger">{{ s.belum_subsls_qty }}</td>
+                  <td class="text-end text-danger">{{ s.belum_subsls_pct }}</td>
+                </tr>
+                {% else %}
+                <tr>
+                  <td colspan="6" class="text-center text-muted py-2">Belum ada data SubSLS.</td>
+                </tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+    {% endfor %}
+
+    <!-- ============================================================ -->
+    <!-- MENU 3: PROFIL & PENGATURAN LINK GOOGLE DRIVE                -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'profil' %}
+    <h4 class="fw-bold mb-3">Profil Petugas & Konfigurasi Google Drive</h4>
+    {% if request.query_params.get('saved') %}
+    <div class="alert alert-success py-2 small">Profil dan pengaturan tautan Google Drive berhasil diperbarui!</div>
+    {% endif %}
+    <div class="card shadow-sm border-0" style="max-width: 680px;">
+      <div class="card-body">
+        <form method="POST" action="/api/update-profile">
+          <div class="row g-3">
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Email Login</label>
+              <input type="text" class="form-control bg-light" value="{{ user.email }}" readonly>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Password Baru <span class="text-muted fw-normal">(Opsional)</span></label>
+              <input type="password" name="new_password" class="form-control" placeholder="Isi jika ingin mengganti password">
+            </div>
+            <div class="col-12">
+              <label class="form-label small fw-semibold">Nama Petugas Matching</label>
+              <input type="text" name="nama_petugas" class="form-control" value="{{ user.nama_petugas }}" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">NIK</label>
+              <input type="text" class="form-control bg-light" value="{{ user.nik or '-' }}" readonly>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">SOBAT ID</label>
+              <input type="text" class="form-control bg-light" value="{{ user.sobat_id or '-' }}" readonly>
+            </div>
+            <div class="col-12">
+              <label class="form-label small fw-semibold">SLS yang Dikerjakan <span class="badge bg-info-subtle text-dark border">{{ user_sls_codes|length }} SLS</span></label>
+              <textarea class="form-control form-control-sm bg-light" rows="3" readonly>{{ user.sls_dikerjakan or 'Belum ditetapkan (semua SLS diterima)' }}</textarea>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Provinsi</label>
+              <input type="text" name="provinsi" class="form-control" value="{{ user.provinsi }}" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Kabupaten / Kota</label>
+              <input type="text" name="kabupaten_kota" class="form-control" value="{{ user.kabupaten_kota }}" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Waktu Pelaksanaan (Header Surat)</label>
+              <input type="text" name="waktu_pelaksanaan" class="form-control" value="{{ user.waktu_pelaksanaan }}" required>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label small fw-semibold">Tembusan</label>
+              <input type="text" name="tembusan" class="form-control" value="{{ user.tembusan or '' }}">
+            </div>
+
+            <hr class="my-2">
+            <div class="col-12">
+              <label class="form-label small fw-semibold">Link Folder Google Drive Utama (Public)</label>
+              <input type="url" name="drive_folder_url" class="form-control" value="{{ drive_folder_url }}" placeholder="https://drive.google.com/drive/folders/...">
+            </div>
+            <div class="col-12">
+              <label class="form-label small fw-semibold">URL Web App Google Apps Script (Auto-Upload)</label>
+              <input type="url" name="gas_url" class="form-control" value="{{ gas_url }}" placeholder="https://script.google.com/macros/s/.../exec">
+            </div>
+          </div>
+          <button type="submit" class="btn btn-success mt-3 fw-semibold">Simpan Perubahan Profil</button>
+        </form>
+      </div>
+    </div>
+    {% endif %}
+
+  </div>
+</div>
+
+<!-- MODAL KONFIRMASI & LENGKAPI ISIAN EXCEL (LAMPIRAN 3) -->
+<div class="modal fade" id="excelConfirmModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-lg modal-dialog-scrollable">
+    <div class="modal-content">
+      <div class="modal-header bg-light">
+        <div>
+          <h6 class="modal-title fw-bold text-success mb-0" id="ecModalTitle">
+            <i class="bi bi-file-earmark-excel me-1"></i> Konfirmasi & Lengkapi Isian Excel
+          </h6>
+          <div class="small text-muted" id="ecModalSubtitle">Pilih ID SubSLS lalu lengkapi angka Match, PES, SE, Approved, dan Rejected sesuai Lampiran 3.</div>
+        </div>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body">
+        <div class="row g-2 align-items-end mb-3 pb-3 border-bottom">
+          <div class="col-md-8">
+            <label class="form-label small fw-semibold mb-1">Pilih ID SubSLS / Baris Data</label>
+            <select id="ecRowSelect" class="form-select form-select-sm"></select>
+          </div>
+          <div class="col-md-4 d-flex gap-1">
+            <button type="button" class="btn btn-outline-success btn-sm flex-fill" onclick="ecAddRow()">
+              <i class="bi bi-plus-circle me-1"></i>Tambah SubSLS
+            </button>
+            <button type="button" class="btn btn-outline-danger btn-sm" title="Hapus baris ini" onclick="ecDeleteCurrentRow()">
+              <i class="bi bi-trash"></i>
+            </button>
+          </div>
+          <div class="col-12 mt-2">
+            <label class="form-label small fw-semibold mb-1">ID / Nama SubSLS (sesuai Lampiran 3)</label>
+            <input type="text" id="ec_wilayah" list="ecAllowedSlsList" class="form-control form-control-sm" placeholder="[3519...] RT 001 RW 001 ...">
+            <datalist id="ecAllowedSlsList"></datalist>
+            <div class="form-text small d-none" id="ecAllowedSlsHint"></div>
+          </div>
+        </div>
+
+        <div class="row g-3 small">
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Target Matching</label>
+            <input type="number" min="0" id="ec_target" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Match <span class="badge bg-light text-dark border ms-1" id="ec_match_pct">0%</span></label>
+            <input type="number" min="0" id="ec_match_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Mungkin Match <span class="badge bg-light text-dark border ms-1" id="ec_mungkin_pct">0%</span></label>
+            <input type="number" min="0" id="ec_mungkin_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Hanya ada di PES <span class="badge bg-light text-dark border ms-1" id="ec_pes_pct">0%</span></label>
+            <input type="number" min="0" id="ec_pes_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Hanya ada di SE <span class="badge bg-light text-dark border ms-1" id="ec_se_pct">0%</span></label>
+            <input type="number" min="0" id="ec_se_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Belum Clerical <span class="badge bg-light text-dark border ms-1" id="ec_belum_pct">0%</span></label>
+            <input type="number" min="0" id="ec_belum_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Approved <span class="badge bg-light text-dark border ms-1" id="ec_app_pct">0%</span></label>
+            <input type="number" min="0" id="ec_app_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Rejected <span class="badge bg-light text-dark border ms-1" id="ec_rej_pct">0%</span></label>
+            <input type="number" min="0" id="ec_rej_qty" class="form-control form-control-sm ec-num">
+          </div>
+
+          <div class="col-12"><hr class="my-1"></div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Target SubSLS</label>
+            <input type="number" min="0" id="ec_target_subsls" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Selesai Clerical SubSLS <span class="badge bg-light text-dark border ms-1" id="ec_selesai_pct">0%</span></label>
+            <input type="number" min="0" id="ec_selesai_qty" class="form-control form-control-sm ec-num">
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Belum Selesai SubSLS <span class="badge bg-light text-dark border ms-1" id="ec_belum_subsls_pct">0%</span></label>
+            <input type="number" min="0" id="ec_belum_subsls_qty" class="form-control form-control-sm ec-num">
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer d-flex justify-content-between">
+        <span class="small text-muted" id="ecRowCounter">0 baris</span>
+        <div class="d-flex gap-2">
+          <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+          <button type="button" class="btn btn-outline-success btn-sm fw-semibold" onclick="ecSaveAll(false)">
+            <i class="bi bi-save me-1"></i>Simpan Sementara
+          </button>
+          <button type="button" class="btn btn-success btn-sm fw-semibold" onclick="ecSaveAll(true)">
+            <i class="bi bi-check-circle me-1"></i>Simpan & Konfirmasi Isian
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- POPUP PROGRESS UPLOAD -->
+<div id="uploadProgressOverlay" class="upload-overlay" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
+  <div class="card shadow-lg border-0" style="max-width: 430px; width: 100%; border-radius: 14px;">
+    <div class="card-body p-4">
+      <div class="d-flex align-items-center gap-3 mb-3">
+        <div id="uploadModalIcon">
+          <div class="spinner-border text-success" role="status" style="width: 1.75rem; height: 1.75rem;"></div>
+        </div>
+        <div class="flex-grow-1 overflow-hidden">
+          <h6 class="fw-bold mb-0" id="uploadModalTitle">Mengupload File...</h6>
+          <div class="text-muted small text-truncate" id="uploadModalFileInfo">Menyiapkan file...</div>
+        </div>
+        <span class="badge bg-success-subtle text-success fw-bold fs-6" id="uploadModalPercent">0%</span>
+      </div>
+
+      <div class="progress mb-2" style="height: 12px; border-radius: 999px;">
+        <div id="uploadProgressBar" class="progress-bar progress-bar-striped progress-bar-animated bg-success" role="progressbar" style="width: 0%;"></div>
+      </div>
+
+      <div class="small text-muted" id="uploadModalStatus">Menghubungkan ke server...</div>
+
+      <div class="text-end mt-3 d-none" id="uploadModalActions">
+        <button type="button" id="uploadModalCloseBtn" class="btn btn-sm btn-success fw-semibold px-3">OK</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
+<script>
+document.querySelectorAll('.js-progress').forEach(el => {
+  el.style.width = (el.dataset.width || 0) + '%';
+});
+
+function formatBytes(bytes) {
+  if (!bytes || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB'];
+  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
+  return (bytes / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+}
+
+const uploadPopup = {
+  overlay: document.getElementById('uploadProgressOverlay'),
+  icon: document.getElementById('uploadModalIcon'),
+  title: document.getElementById('uploadModalTitle'),
+  fileInfo: document.getElementById('uploadModalFileInfo'),
+  percent: document.getElementById('uploadModalPercent'),
+  bar: document.getElementById('uploadProgressBar'),
+  status: document.getElementById('uploadModalStatus'),
+  actions: document.getElementById('uploadModalActions'),
+  closeBtn: document.getElementById('uploadModalCloseBtn'),
+  onClose: null,
+
+  open(title, fileInfo) {
+    this.onClose = null;
+    this.title.textContent = title;
+    this.fileInfo.textContent = fileInfo || '';
+    this.icon.innerHTML = '<div class="spinner-border text-success" role="status" style="width: 1.75rem; height: 1.75rem;"></div>';
+    this.percent.className = 'badge bg-success-subtle text-success fw-bold fs-6';
+    this.percent.textContent = '0%';
+    this.bar.className = 'progress-bar progress-bar-striped progress-bar-animated bg-success';
+    this.bar.style.width = '0%';
+    this.status.className = 'small text-muted';
+    this.status.textContent = 'Memulai proses upload...';
+    this.actions.classList.add('d-none');
+    this.overlay.classList.add('show');
+  },
+
+  setProgress(pct, statusText) {
+    const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+    this.percent.textContent = clamped + '%';
+    this.bar.style.width = clamped + '%';
+    if (statusText) this.status.textContent = statusText;
+  },
+
+  setSuccess(message, onDone) {
+    this.icon.innerHTML = '<i class="bi bi-check-circle-fill text-success fs-3"></i>';
+    this.percent.className = 'badge bg-success text-white fw-bold fs-6';
+    this.percent.textContent = '100%';
+    this.bar.className = 'progress-bar bg-success';
+    this.bar.style.width = '100%';
+    this.status.className = 'small text-success fw-semibold';
+    this.status.textContent = message || 'Upload berhasil!';
+    this.closeBtn.className = 'btn btn-sm btn-success fw-semibold px-3';
+    this.closeBtn.textContent = 'Selesai';
+    this.actions.classList.remove('d-none');
+    this.onClose = onDone || (() => this.close());
+  },
+
+  setError(message) {
+    this.icon.innerHTML = '<i class="bi bi-x-circle-fill text-danger fs-3"></i>';
+    this.percent.className = 'badge bg-danger text-white fw-bold fs-6';
+    this.percent.textContent = 'Gagal';
+    this.bar.className = 'progress-bar bg-danger';
+    this.bar.style.width = '100%';
+    this.status.className = 'small text-danger fw-semibold';
+    this.status.textContent = message || 'Terjadi kesalahan saat upload.';
+    this.closeBtn.className = 'btn btn-sm btn-danger fw-semibold px-3';
+    this.closeBtn.textContent = 'Tutup';
+    this.actions.classList.remove('d-none');
+    this.onClose = () => this.close();
+  },
+
+  close() {
+    this.overlay.classList.remove('show');
+  }
+};
+
+uploadPopup.closeBtn.addEventListener('click', () => {
+  if (typeof uploadPopup.onClose === 'function') uploadPopup.onClose();
+  else uploadPopup.close();
+});
+
+function describeSelectedFiles(fileInput) {
+  if (!fileInput || !fileInput.files || fileInput.files.length === 0) return '';
+  const files = Array.from(fileInput.files);
+  const totalSize = files.reduce((acc, f) => acc + (f.size || 0), 0);
+  if (files.length === 1) return `${files[0].name} (${formatBytes(totalSize)})`;
+  return `${files.length} file dipilih (${formatBytes(totalSize)})`;
+}
+
+function uploadWithProgress({ url, formData, title, fileInfo, processingText, onSuccess, onFinally }) {
+  uploadPopup.open(title, fileInfo);
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', url, true);
+  xhr.setRequestHeader('X-Requested-With', 'XMLHttpRequest');
+
+  xhr.upload.onprogress = (e) => {
+    if (e.lengthComputable && e.total > 0) {
+      const pct = Math.round((e.loaded / e.total) * 100);
+      if (pct < 100) {
+        uploadPopup.setProgress(pct, `Mengirim file... ${formatBytes(e.loaded)} / ${formatBytes(e.total)}`);
+      } else {
+        uploadPopup.setProgress(100, processingText || 'File terkirim. Memproses & menyimpan di server...');
+      }
+    }
+  };
+
+  xhr.upload.onload = () => {
+    uploadPopup.setProgress(100, processingText || 'File terkirim. Memproses & menyimpan di server...');
+  };
+
+  xhr.onload = () => {
+    let data = {};
+    try { data = JSON.parse(xhr.responseText || '{}'); } catch (_) {}
+    if (onFinally) onFinally();
+    if (xhr.status >= 200 && xhr.status < 300 && data.status !== 'error') {
+      uploadPopup.setSuccess(data.message || 'Upload berhasil!', () => {
+        if (onSuccess) onSuccess(data);
+        else window.location.reload();
+      });
+    } else {
+      uploadPopup.setError(data.message || data.detail || `Upload gagal (HTTP ${xhr.status}).`);
+    }
+  };
+
+  xhr.onerror = () => {
+    if (onFinally) onFinally();
+    uploadPopup.setError('Koneksi ke server terputus saat upload.');
+  };
+
+  xhr.send(formData);
+}
+
+const excelConfirmModalEl = document.getElementById('excelConfirmModal');
+const excelConfirmModal = excelConfirmModalEl ? new bootstrap.Modal(excelConfirmModalEl) : null;
+const ecState = { report_date: '', category: '', rows: [], allowed_sls: [], currentIndex: 0 };
+
+function ecCalcPct(v, base) {
+  const n = Number(v) || 0;
+  const b = Number(base) || 0;
+  return b > 0 ? (Math.round((n / b) * 10000) / 100) + '%' : '0%';
+}
+
+function ecUpdateLivePct() {
+  const target = Number(document.getElementById('ec_target').value) || 0;
+  const tSub = Number(document.getElementById('ec_target_subsls').value) || 0;
+  document.getElementById('ec_match_pct').textContent = ecCalcPct(document.getElementById('ec_match_qty').value, target);
+  document.getElementById('ec_mungkin_pct').textContent = ecCalcPct(document.getElementById('ec_mungkin_qty').value, target);
+  document.getElementById('ec_pes_pct').textContent = ecCalcPct(document.getElementById('ec_pes_qty').value, target);
+  document.getElementById('ec_se_pct').textContent = ecCalcPct(document.getElementById('ec_se_qty').value, target);
+  document.getElementById('ec_belum_pct').textContent = ecCalcPct(document.getElementById('ec_belum_qty').value, target);
+  document.getElementById('ec_app_pct').textContent = ecCalcPct(document.getElementById('ec_app_qty').value, target);
+  document.getElementById('ec_rej_pct').textContent = ecCalcPct(document.getElementById('ec_rej_qty').value, target);
+  document.getElementById('ec_selesai_pct').textContent = ecCalcPct(document.getElementById('ec_selesai_qty').value, tSub);
+  document.getElementById('ec_belum_subsls_pct').textContent = ecCalcPct(document.getElementById('ec_belum_subsls_qty').value, tSub);
+}
+
+function ecSyncFormToCurrentRow() {
+  const r = ecState.rows[ecState.currentIndex];
+  if (!r) return;
+  r.wilayah = document.getElementById('ec_wilayah').value.trim() || r.wilayah;
+  r.target = Number(document.getElementById('ec_target').value) || 0;
+  r.match_qty = Number(document.getElementById('ec_match_qty').value) || 0;
+  r.mungkin_qty = Number(document.getElementById('ec_mungkin_qty').value) || 0;
+  r.pes_qty = Number(document.getElementById('ec_pes_qty').value) || 0;
+  r.se_qty = Number(document.getElementById('ec_se_qty').value) || 0;
+  r.belum_qty = Number(document.getElementById('ec_belum_qty').value) || 0;
+  r.app_qty = Number(document.getElementById('ec_app_qty').value) || 0;
+  r.rej_qty = Number(document.getElementById('ec_rej_qty').value) || 0;
+  r.target_subsls = Number(document.getElementById('ec_target_subsls').value) || 0;
+  r.selesai_qty = Number(document.getElementById('ec_selesai_qty').value) || 0;
+  r.belum_subsls_qty = Number(document.getElementById('ec_belum_subsls_qty').value) || 0;
+}
+
+function ecRenderDropdown() {
+  const sel = document.getElementById('ecRowSelect');
+  sel.innerHTML = '';
+  ecState.rows.forEach((r, idx) => {
+    const opt = document.createElement('option');
+    opt.value = String(idx);
+    opt.textContent = `${idx + 1}. ${r.wilayah || '(Tanpa Nama SubSLS)'}`;
+    if (idx === ecState.currentIndex) opt.selected = true;
+    sel.appendChild(opt);
+  });
+  document.getElementById('ecRowCounter').textContent = `Baris ${ecState.currentIndex + 1} dari ${ecState.rows.length} SubSLS`;
+}
+
+function ecLoadRowToForm(idx) {
+  ecState.currentIndex = idx;
+  const r = ecState.rows[idx] || {};
+  document.getElementById('ec_wilayah').value = r.wilayah || '';
+  document.getElementById('ec_target').value = r.target ?? 0;
+  document.getElementById('ec_match_qty').value = r.match_qty ?? 0;
+  document.getElementById('ec_mungkin_qty').value = r.mungkin_qty ?? 0;
+  document.getElementById('ec_pes_qty').value = r.pes_qty ?? 0;
+  document.getElementById('ec_se_qty').value = r.se_qty ?? 0;
+  document.getElementById('ec_belum_qty').value = r.belum_qty ?? 0;
+  document.getElementById('ec_app_qty').value = r.app_qty ?? 0;
+  document.getElementById('ec_rej_qty').value = r.rej_qty ?? 0;
+  document.getElementById('ec_target_subsls').value = r.target_subsls ?? 1;
+  document.getElementById('ec_selesai_qty').value = r.selesai_qty ?? 0;
+  document.getElementById('ec_belum_subsls_qty').value = r.belum_subsls_qty ?? 0;
+  ecRenderDropdown();
+  ecUpdateLivePct();
+}
+
+document.getElementById('ecRowSelect')?.addEventListener('change', (e) => {
+  ecSyncFormToCurrentRow();
+  ecLoadRowToForm(Number(e.target.value) || 0);
+});
+
+document.getElementById('ec_wilayah')?.addEventListener('input', () => {
+  if (ecState.rows[ecState.currentIndex]) {
+    ecState.rows[ecState.currentIndex].wilayah = document.getElementById('ec_wilayah').value;
+    ecRenderDropdown();
+  }
+});
+
+document.querySelectorAll('.ec-num').forEach((el) => {
+  el.addEventListener('input', ecUpdateLivePct);
+});
+
+function ecAddRow() {
+  ecSyncFormToCurrentRow();
+  let defaultWilayah = `SubSLS Baru ${ecState.rows.length + 1}`;
+  if (ecState.allowed_sls.length > 0) {
+    const usedCodes = new Set(ecState.rows.map(r => (String(r.wilayah || '').match(/\d{16}/) || [''])[0]));
+    const nextCode = ecState.allowed_sls.find(c => !usedCodes.has(c));
+    if (!nextCode) {
+      alert(`Semua ${ecState.allowed_sls.length} SLS yang dikerjakan Anda sudah ada di daftar.`);
+      return;
+    }
+    defaultWilayah = `[${nextCode}]`;
+  }
+  ecState.rows.push({
+    wilayah: defaultWilayah,
+    target: 0, match_qty: 0, mungkin_qty: 0, pes_qty: 0, se_qty: 0,
+    belum_qty: 0, app_qty: 0, rej_qty: 0,
+    target_subsls: 1, selesai_qty: 0, belum_subsls_qty: 1
+  });
+  ecLoadRowToForm(ecState.rows.length - 1);
+  document.getElementById('ec_wilayah').focus();
+  document.getElementById('ec_wilayah').select();
+}
+
+function ecDeleteCurrentRow() {
+  if (ecState.rows.length <= 1) {
+    alert('Minimal harus tersisa 1 baris SubSLS.');
+    return;
+  }
+  if (!confirm('Hapus baris SubSLS yang sedang dipilih ini?')) return;
+  ecState.rows.splice(ecState.currentIndex, 1);
+  ecLoadRowToForm(Math.max(0, ecState.currentIndex - 1));
+}
+
+async function openExcelConfirmModal(reportDate, category) {
+  const res = await fetch(`/api/daily-matching-rows?report_date=${encodeURIComponent(reportDate)}&category=${encodeURIComponent(category)}`);
+  const data = await res.json();
+  if (!res.ok) {
+    alert(data.detail || 'Gagal memuat data.');
+    return;
+  }
+  ecState.report_date = data.report_date;
+  ecState.category = data.category;
+  ecState.allowed_sls = Array.isArray(data.allowed_sls) ? data.allowed_sls : [];
+
+  const dl = document.getElementById('ecAllowedSlsList');
+  const hint = document.getElementById('ecAllowedSlsHint');
+  if (dl) {
+    dl.innerHTML = '';
+    ecState.allowed_sls.forEach((code) => {
+      const opt = document.createElement('option');
+      opt.value = `[${code}]`;
+      dl.appendChild(opt);
+    });
+  }
+  if (hint) {
+    if (ecState.allowed_sls.length > 0) {
+      hint.textContent = `Hanya dapat mengisi/mengupdate ${ecState.allowed_sls.length} SubSLS yang termasuk dalam tugas Anda.`;
+      hint.classList.remove('d-none');
+    } else {
+      hint.classList.add('d-none');
+    }
+  }
+
+  let loadedRows = Array.isArray(data.rows) ? data.rows : [];
+  // Jika berasal dari format Operator (belum punya kode 16 digit SubSLS) dan user punya daftar SLS tugas, siapkan dropdown per SLS tugasnya
+  const hasAnySlsCode = loadedRows.some(r => /\d{16}/.test(String(r.wilayah || '')));
+  if (ecState.allowed_sls.length > 0 && (!loadedRows.length || !hasAnySlsCode)) {
+    loadedRows = ecState.allowed_sls.map((code) => ({
+      wilayah: `[${code}]`,
+      target: 0, match_qty: 0, mungkin_qty: 0, pes_qty: 0, se_qty: 0,
+      belum_qty: 0, app_qty: 0, rej_qty: 0,
+      target_subsls: 1, selesai_qty: 0, belum_subsls_qty: 1
+    }));
+  } else if (!loadedRows.length) {
+    loadedRows = [{
+      wilayah: 'SubSLS 1', target: 0, match_qty: 0, mungkin_qty: 0, pes_qty: 0, se_qty: 0,
+      belum_qty: 0, app_qty: 0, rej_qty: 0, target_subsls: 1, selesai_qty: 0, belum_subsls_qty: 1
+    }];
+  }
+  ecState.rows = loadedRows;
+  document.getElementById('ecModalTitle').innerHTML = `<i class="bi bi-pencil-square me-1"></i> Lengkapi & Konfirmasi Isian — ${category.toUpperCase()} (${data.tanggal_indo})`;
+  ecLoadRowToForm(0);
+  if (excelConfirmModal) excelConfirmModal.show();
+}
+
+async function ecSaveAll(markConfirmed) {
+  ecSyncFormToCurrentRow();
+  const res = await fetch('/api/save-excel-confirmation', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      report_date: ecState.report_date,
+      category: ecState.category,
+      rows: ecState.rows,
+      mark_confirmed: markConfirmed
+    })
+  });
+  const data = await res.json();
+  if (!res.ok) {
+    alert(data.detail || data.message || 'Gagal menyimpan perubahan.');
+    return;
+  }
+  if (excelConfirmModal) excelConfirmModal.hide();
+  alert(data.message);
+  window.location.reload();
+}
+
+async function deleteDailyFile(reportDate, itemType) {
+  const labelMap = { foto: 'Foto Dokumentasi', usaha: 'File Matching Usaha', keluarga: 'File Matching Keluarga', individu: 'File Matching Individu' };
+  const label = labelMap[itemType] || itemType;
+  if (!confirm(`Yakin ingin menghapus ${label} tanggal ${reportDate}?`)) return;
+  const fd = new FormData();
+  fd.append('report_date', reportDate);
+  fd.append('item_type', itemType);
+  const res = await fetch('/api/delete-daily-file', { method: 'POST', body: fd });
+  const data = await res.json();
+  alert(data.message || data.detail || 'Selesai');
+  if (res.ok) window.location.reload();
+}
+
+async function submitPresensi() {
+  const fd = new FormData(document.getElementById('formPresensi'));
+  fd.append('report_date', document.getElementById('globalDate').value);
+  const res = await fetch('/api/save-presensi', { method: 'POST', body: fd });
+  const data = await res.json();
+  alert(data.message);
+  window.location.reload();
+}
+
+function submitFoto(btn) {
+  const form = document.getElementById('formFoto');
+  if (!form.checkValidity()) { form.reportValidity(); return; }
+  const origHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerText = "Mengompres & Upload...";
+  const fd = new FormData(form);
+  fd.append('report_date', document.getElementById('globalDate').value);
+
+  uploadWithProgress({
+    url: '/api/save-foto',
+    formData: fd,
+    title: 'Mengupload Foto Dokumentasi',
+    fileInfo: describeSelectedFiles(form.querySelector('input[type="file"]')),
+    processingText: 'File terkirim. Mengompres foto & mengirim ke Google Drive...',
+    onSuccess: () => window.location.reload(),
+    onFinally: () => { btn.disabled = false; btn.innerHTML = origHtml; }
+  });
+}
+
+function submitFiles(btn) {
+  const form = document.getElementById('formFiles');
+  if (!form.checkValidity()) { form.reportValidity(); return; }
+  const origHtml = btn.innerHTML;
+  btn.disabled = true;
+  btn.innerText = "Memproses & Upload...";
+  const fd = new FormData(form);
+  fd.append('report_date', document.getElementById('globalDate').value);
+
+  uploadWithProgress({
+    url: '/api/save-files',
+    formData: fd,
+    title: 'Mengupload File Matching',
+    fileInfo: describeSelectedFiles(form.querySelector('input[type="file"]')),
+    processingText: 'File terkirim. Memparsing data Excel/PDF & upload ke Google Drive...',
+    onSuccess: () => window.location.reload(),
+    onFinally: () => { btn.disabled = false; btn.innerHTML = origHtml; }
+  });
+}
+
+async function generateDocx(btn) {
+  btn.disabled = true;
+  btn.innerText = "Generating .DOCX...";
+  const fd = new FormData();
+  fd.append('mode_tabel', 'detail');
+  fd.append('push_drive', 'true');
+  const res = await fetch('/api/generate-docx', { method: 'POST', body: fd });
+  const data = await res.json();
+  btn.disabled = false;
+  btn.innerText = "Generate & Push .DOCX ke Drive";
+  if (data.status === 'success') {
+    window.open(data.download_url, '_blank');
+    if (data.drive_url) {
+      alert("Laporan berhasil digenerate dan otomatis terupload ke Google Drive!");
+    } else {
+      alert("Laporan berhasil digenerate! (Isi URL Google Apps Script di menu Profil agar otomatis terupload ke Drive).");
+    }
+  }
+}
+</script>
+</body>
+</html>
