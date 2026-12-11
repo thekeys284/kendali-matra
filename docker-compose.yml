@@ -5,7 +5,7 @@ services:
     container_name: kendali-mitra
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-8000}:8000"
+      - "${APP_PORT:-4488}:8000"
     environment:
       - TZ=Asia/Jakarta
       - DATA_DIR=/app/data
