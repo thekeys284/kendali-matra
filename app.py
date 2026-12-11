@@ -8,6 +8,7 @@ import shutil
 import hashlib
 import secrets
 import sqlite3
+import tempfile
 from urllib.parse import quote_plus
 from datetime import datetime, date, timedelta
 from typing import List, Optional
@@ -913,6 +914,7 @@ async def admin_panel(
     request: Request,
     tab: str = "users",
     filter_user_id: Optional[int] = None,
+    db_table: str = "users",
     session_token: Optional[str] = Cookie(default=None)
 ):
     user = get_current_user(session_token)
@@ -945,6 +947,29 @@ async def admin_panel(
             ORDER BY d.report_date DESC, u.nama_petugas ASC
         """).fetchall()]
 
+    db_tables = []
+    db_selected_table = ""
+    db_columns = []
+    db_rows = []
+    if tab == "dbbrowser":
+        tbl_names = [
+            r[0] for r in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+            ).fetchall()
+        ]
+        for tname in tbl_names:
+            cnt = conn.execute(f'SELECT COUNT(*) FROM "{tname}"').fetchone()[0]
+            db_tables.append({"name": tname, "count": cnt})
+        if tbl_names:
+            db_selected_table = db_table if db_table in tbl_names else tbl_names[0]
+            cur = conn.execute(f'SELECT * FROM "{db_selected_table}" LIMIT 200')
+            db_columns = [col[0] for col in cur.description] if cur.description else []
+            for row in cur.fetchall():
+                vals = list(row)
+                if db_selected_table == "app_settings" and len(vals) >= 2 and vals[0] == "session_secret":
+                    vals[1] = "******** (tersembunyi)"
+                db_rows.append(vals)
+
     conn.close()
 
     for dr in daily_rows:
@@ -962,9 +987,100 @@ async def admin_panel(
         "all_users": user_summaries,
         "daily_rows": daily_rows,
         "filter_user_id": filter_user_id,
+        "db_tables": db_tables,
+        "db_selected_table": db_selected_table,
+        "db_columns": db_columns,
+        "db_rows": db_rows,
+        "db_path_display": os.path.abspath(DB_PATH),
         "gas_url": get_setting("gas_url"),
         "drive_folder_url": get_setting("drive_folder_url")
     })
+
+
+@app.post("/admin/db/query")
+async def admin_db_query(
+    sql: str = Form(...),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    query = (sql or "").strip()
+    if not query:
+        return JSONResponse({"status": "error", "message": "Query SQL tidak boleh kosong."}, status_code=400)
+
+    conn = get_db()
+    try:
+        cur = conn.execute(query)
+        if cur.description:
+            cols = [c[0] for c in cur.description]
+            raw_rows = cur.fetchmany(500)
+            out_rows = []
+            for r in raw_rows:
+                vals = list(r)
+                if "key" in cols and "value" in cols:
+                    k_idx = cols.index("key")
+                    v_idx = cols.index("value")
+                    if vals[k_idx] == "session_secret":
+                        vals[v_idx] = "******** (tersembunyi)"
+                out_rows.append(vals)
+            conn.close()
+            return JSONResponse({
+                "status": "success",
+                "columns": cols,
+                "rows": out_rows,
+                "rowcount": len(out_rows),
+                "message": f"Menampilkan {len(out_rows)} baris."
+            })
+        else:
+            conn.commit()
+            affected = cur.rowcount
+            conn.close()
+            return JSONResponse({
+                "status": "success",
+                "columns": [],
+                "rows": [],
+                "rowcount": affected,
+                "message": f"Query berhasil dieksekusi ({affected} baris terpengaruh)."
+            })
+    except Exception as e:
+        conn.close()
+        return JSONResponse({"status": "error", "message": f"SQL Error: {e}"}, status_code=400)
+
+
+@app.get("/admin/db/download")
+async def admin_db_download(session_token: Optional[str] = Cookie(default=None)):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as tf:
+        tmp_path = tf.name
+
+    try:
+        src_conn = sqlite3.connect(DB_PATH, timeout=30)
+        dst_conn = sqlite3.connect(tmp_path)
+        try:
+            src_conn.backup(dst_conn)
+        finally:
+            dst_conn.close()
+            src_conn.close()
+        with open(tmp_path, "rb") as f:
+            db_bytes = f.read()
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=db_bytes,
+        media_type="application/x-sqlite3",
+        headers={"Content-Disposition": f'attachment; filename="laporan_pes_backup_{stamp}.db"'},
+    )
 
 
 @app.post("/admin/users/save")

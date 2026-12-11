@@ -35,6 +35,9 @@
         <a class="nav-link {% if active_tab == 'database' %}active{% endif %}" href="/admin?tab=database">
           <i class="bi bi-database-gear me-2"></i> Edit Database Harian
         </a>
+        <a class="nav-link {% if active_tab == 'dbbrowser' %}active{% endif %}" href="/admin?tab=dbbrowser">
+          <i class="bi bi-terminal-split me-2"></i> DB Browser (SQLite)
+        </a>
         <a class="nav-link {% if active_tab == 'settings' %}active{% endif %}" href="/admin?tab=settings">
           <i class="bi bi-cloud-check me-2"></i> Pengaturan Drive
         </a>
@@ -410,7 +413,108 @@
     </div>
 
     <!-- ============================================================ -->
-    <!-- TAB 3: PENGATURAN GOOGLE DRIVE                               -->
+    <!-- TAB 3: DB BROWSER (SQLITE VIEWER & SQL CONSOLE)              -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'dbbrowser' %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">DB Browser (SQLite)</h4>
+        <span class="text-muted small">Jelajahi tabel database, jalankan query SQL, atau unduh backup file <code>.db</code>.</span>
+      </div>
+      <a href="/admin/db/download" class="btn btn-success btn-sm fw-semibold">
+        <i class="bi bi-download me-1"></i> Download Backup (.db)
+      </a>
+    </div>
+
+    <!-- PILIH TABEL -->
+    <div class="d-flex flex-wrap gap-2 mb-3">
+      {% for tbl in db_tables %}
+      <a href="/admin?tab=dbbrowser&db_table={{ tbl.name }}"
+         class="btn btn-sm {% if db_selected_table == tbl.name %}btn-dark fw-semibold{% else %}btn-outline-secondary{% endif %}">
+        <i class="bi bi-table me-1"></i> {{ tbl.name }}
+        <span class="badge {% if db_selected_table == tbl.name %}bg-success{% else %}bg-secondary{% endif %} ms-1">{{ tbl.count }}</span>
+      </a>
+      {% endfor %}
+    </div>
+
+    <!-- ISI TABEL TERPILIH -->
+    <div class="card shadow-sm border-0 mb-4">
+      <div class="card-header bg-white py-2 d-flex justify-content-between align-items-center">
+        <span class="fw-bold small"><i class="bi bi-grid-3x3 me-1 text-success"></i> Tabel: <code>{{ db_selected_table }}</code> (maks. 200 baris)</span>
+        <span class="text-muted" style="font-size: 11px;">Klik sel teks panjang untuk melihat isi lengkap</span>
+      </div>
+      <div class="table-responsive" style="max-height: 420px;">
+        <table class="table table-bordered table-hover table-sm mb-0" style="font-size: 12px;">
+          <thead class="table-light sticky-top">
+            <tr>
+              {% for col in db_columns %}
+              <th class="text-nowrap">{{ col }}</th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in db_rows %}
+            <tr>
+              {% for val in row %}
+              {% set s = '' if val is none else (val | string) %}
+              <td class="text-nowrap" style="max-width: 240px; overflow: hidden; text-overflow: ellipsis; cursor: {% if s|length > 40 %}pointer{% else %}default{% endif %};"
+                  {% if s|length > 40 %}onclick='showCellPreview({{ s | tojson }})' title="Klik untuk melihat isi lengkap"{% endif %}>
+                {% if val is none %}<span class="text-muted fst-italic">NULL</span>{% else %}{{ s }}{% endif %}
+              </td>
+              {% endfor %}
+            </tr>
+            {% else %}
+            <tr><td colspan="{{ db_columns|length or 1 }}" class="text-center text-muted py-3">Tabel kosong.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- SQL QUERY CONSOLE -->
+    <div class="card shadow-sm border-0">
+      <div class="card-header bg-white py-2 d-flex flex-wrap justify-content-between align-items-center gap-2">
+        <span class="fw-bold small"><i class="bi bi-terminal me-1 text-success"></i> SQL Query Console</span>
+        <div class="d-flex flex-wrap gap-1">
+          <button type="button" class="btn btn-outline-secondary btn-sm py-0" style="font-size: 11px;" onclick="setSqlPreset('SELECT id, email, nama_petugas, nik, sobat_id, role FROM users ORDER BY id;')">Users</button>
+          <button type="button" class="btn btn-outline-secondary btn-sm py-0" style="font-size: 11px;" onclick="setSqlPreset('SELECT id, user_id, report_date, presensi_status, usaha_source, individu_source, keluarga_source FROM daily_admin ORDER BY report_date DESC;')">Daily Admin</button>
+          <button type="button" class="btn btn-outline-secondary btn-sm py-0" style="font-size: 11px;" onclick="setSqlPreset('SELECT * FROM app_settings;')">Settings</button>
+        </div>
+      </div>
+      <div class="card-body">
+        <textarea id="sqlInput" class="form-control font-monospace small mb-2" rows="3" placeholder="SELECT * FROM users LIMIT 50;">SELECT id, email, nama_petugas, nik, sobat_id, role FROM users ORDER BY id;</textarea>
+        <div class="d-flex justify-content-between align-items-center mb-2">
+          <span id="sqlStatus" class="small text-muted">Siap menjalankan query SQLite.</span>
+          <button type="button" class="btn btn-success btn-sm fw-semibold" onclick="runSqlQuery()">
+            <i class="bi bi-play-fill me-1"></i> Jalankan SQL
+          </button>
+        </div>
+        <div id="sqlResultWrap" class="table-responsive d-none border rounded" style="max-height: 320px;">
+          <table class="table table-bordered table-sm mb-0" style="font-size: 12px;">
+            <thead id="sqlResultHead" class="table-light sticky-top"></thead>
+            <tbody id="sqlResultBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Modal Preview Sel Panjang -->
+    <div class="modal fade" id="cellPreviewModal" tabindex="-1">
+      <div class="modal-dialog modal-lg">
+        <div class="modal-content">
+          <div class="modal-header py-2">
+            <h6 class="modal-title fw-bold small">Isi Lengkap Kolom</h6>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body">
+            <pre id="cellPreviewText" class="bg-light p-3 rounded small mb-0" style="max-height: 60vh; overflow: auto; white-space: pre-wrap; word-break: break-word;"></pre>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- TAB 4: PENGATURAN GOOGLE DRIVE                               -->
     <!-- ============================================================ -->
     {% elif active_tab == 'settings' %}
     <h4 class="fw-bold mb-3">Konfigurasi Global Google Drive</h4>
@@ -647,6 +751,65 @@ async function adminConfirmExcel(targetUserId, reportDate, category, confirmed) 
   const data = await res.json();
   alert(data.message || data.detail || 'Selesai');
   if (res.ok) window.location.reload();
+}
+
+const cellPreviewModalEl = document.getElementById('cellPreviewModal');
+const cellPreviewModal = cellPreviewModalEl ? new bootstrap.Modal(cellPreviewModalEl) : null;
+
+function showCellPreview(val) {
+  if (!cellPreviewModal) return;
+  let formatted = String(val ?? '');
+  try {
+    const parsed = JSON.parse(formatted);
+    formatted = JSON.stringify(parsed, null, 2);
+  } catch (_) {}
+  document.getElementById('cellPreviewText').textContent = formatted;
+  cellPreviewModal.show();
+}
+
+function setSqlPreset(q) {
+  const el = document.getElementById('sqlInput');
+  if (el) el.value = q;
+}
+
+async function runSqlQuery() {
+  const sql = (document.getElementById('sqlInput')?.value || '').trim();
+  if (!sql) return;
+  if (/^\s*(delete|update|drop|alter|truncate)\b/i.test(sql)) {
+    if (!confirm('Query ini akan mengubah/menghapus data di database. Lanjutkan?')) return;
+  }
+  const statusEl = document.getElementById('sqlStatus');
+  const wrap = document.getElementById('sqlResultWrap');
+  const head = document.getElementById('sqlResultHead');
+  const body = document.getElementById('sqlResultBody');
+  statusEl.className = 'small text-muted';
+  statusEl.textContent = 'Menjalankan query...';
+
+  const fd = new FormData();
+  fd.append('sql', sql);
+  const res = await fetch('/admin/db/query', { method: 'POST', body: fd });
+  const data = await res.json();
+  if (!res.ok || data.status !== 'success') {
+    statusEl.className = 'small text-danger fw-semibold';
+    statusEl.textContent = data.message || data.detail || 'Gagal menjalankan query.';
+    wrap.classList.add('d-none');
+    return;
+  }
+  statusEl.className = 'small text-success fw-semibold';
+  statusEl.textContent = data.message;
+  if (data.columns && data.columns.length > 0) {
+    head.innerHTML = '<tr>' + data.columns.map(c => `<th class="text-nowrap">${String(c).replace(/</g, '&lt;')}</th>`).join('') + '</tr>';
+    body.innerHTML = data.rows.map(row =>
+      '<tr>' + row.map(v => {
+        if (v === null || v === undefined) return '<td><span class="text-muted fst-italic">NULL</span></td>';
+        const s = String(v).replace(/</g, '&lt;');
+        return `<td class="text-nowrap" style="max-width:260px;overflow:hidden;text-overflow:ellipsis;" title="${s.replace(/"/g, '&quot;')}">${s}</td>`;
+      }).join('') + '</tr>'
+    ).join('');
+    wrap.classList.remove('d-none');
+  } else {
+    wrap.classList.add('d-none');
+  }
 }
 
 async function generateForUser(userId, btn) {
