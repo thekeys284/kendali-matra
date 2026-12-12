@@ -795,7 +795,8 @@ async def dashboard(
     if not user:
         return RedirectResponse(url="/login", status_code=302)
 
-    target_date = edit_date if edit_date else date.today().isoformat()
+    today_iso = date.today().isoformat()
+    target_date = edit_date if edit_date else today_iso
     if not edit_date and (target_date < "2026-12-09" or target_date > "2026-12-31"):
         target_date = "2026-12-09"
 
@@ -803,6 +804,10 @@ async def dashboard(
     existing_day = conn.execute(
         "SELECT * FROM daily_admin WHERE user_id = ? AND report_date = ?",
         (user["id"], target_date)
+    ).fetchone()
+    today_row = conn.execute(
+        "SELECT presensi_status, presensi_jam, presensi_catatan FROM daily_admin WHERE user_id = ? AND report_date = ?",
+        (user["id"], today_iso)
     ).fetchone()
     conn.close()
 
@@ -828,6 +833,9 @@ async def dashboard(
         "user_sls_codes": extract_sls_codes(user.get("sls_dikerjakan")),
         "active_tab": tab,
         "target_date": target_date,
+        "today_date": today_iso,
+        "today_date_label": format_tgl_indo(today_iso),
+        "today_presensi": dict(today_row) if today_row else {},
         "is_edit_mode": bool(edit_date),
         "day_data": day_data,
         "schedule": schedule,
@@ -1945,7 +1953,7 @@ async def admin_save_settings(
 # ==========================================
 @app.post("/api/save-presensi")
 async def save_presensi(
-    report_date: str = Form(...),
+    report_date: Optional[str] = Form(None),
     presensi_status: str = Form(...),
     presensi_catatan: str = Form(""),
     session_token: Optional[str] = Cookie(default=None)
@@ -1954,8 +1962,11 @@ async def save_presensi(
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    jam_now = datetime.now().strftime("%H:%M:%S")
-    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    # Absensi selalu menggunakan waktu server real-time hari H (mengabaikan tanggal pojok kanan atas)
+    now_dt = datetime.now()
+    today_str = now_dt.strftime("%Y-%m-%d")
+    jam_now = now_dt.strftime("%H:%M:%S")
+    now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_db()
     conn.execute("""
@@ -1966,10 +1977,15 @@ async def save_presensi(
             presensi_jam=excluded.presensi_jam,
             presensi_catatan=excluded.presensi_catatan,
             updated_at=excluded.updated_at
-    """, (user["id"], report_date, presensi_status, jam_now, presensi_catatan, now_str))
+    """, (user["id"], today_str, presensi_status, jam_now, presensi_catatan, now_str))
     conn.commit()
     conn.close()
-    return JSONResponse({"status": "success", "message": f"Presensi ({presensi_status}) tanggal {report_date} tersimpan!"})
+    return JSONResponse({
+        "status": "success",
+        "report_date": today_str,
+        "presensi_jam": jam_now,
+        "message": f"Presensi ({presensi_status}) hari ini {format_tgl_indo(today_str)} pukul {jam_now} tersimpan!"
+    })
 
 
 @app.post("/api/save-foto")

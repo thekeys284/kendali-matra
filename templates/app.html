@@ -106,24 +106,30 @@
         <div class="card shadow-sm grid-card">
           <div class="card-body d-flex flex-column justify-content-between">
             <div>
-              <h6 class="fw-bold text-success mb-3"><i class="bi bi-calendar-check me-1"></i> 1. Presensi Harian</h6>
-              {% if day_data.presensi_status %}
+              <div class="d-flex justify-content-between align-items-center mb-2">
+                <h6 class="fw-bold text-success mb-0"><i class="bi bi-calendar-check me-1"></i> 1. Presensi Harian</h6>
+                <span class="badge bg-success-subtle text-success border" id="livePresensiClock">{{ today_date_label }}</span>
+              </div>
+              <div class="text-muted mb-2" style="font-size: 11px;">
+                <i class="bi bi-clock me-1"></i>Tercatat otomatis pada tanggal &amp; jam hari ini (tidak mengikuti ubah tanggal pojok kanan).
+              </div>
+              {% if today_presensi.presensi_status %}
               <div class="alert alert-success py-1 px-2 small">
-                Tersimpan: <strong>{{ day_data.presensi_status }}</strong> ({{ day_data.presensi_jam }})
+                Hari ini ({{ today_date_label }}): <strong>{{ today_presensi.presensi_status }}</strong> ({{ today_presensi.presensi_jam }})
               </div>
               {% endif %}
               <form id="formPresensi">
                 <div class="mb-3">
                   <label class="form-label small fw-semibold">Status Kehadiran</label>
                   <select name="presensi_status" class="form-select" required>
-                    <option value="Hadir" {% if day_data.presensi_status == 'Hadir' %}selected{% endif %}>Hadir</option>
-                    <option value="Tugas Luar" {% if day_data.presensi_status == 'Tugas Luar' %}selected{% endif %}>Tugas Luar</option>
-                    <option value="Izin / Sakit" {% if day_data.presensi_status == 'Izin / Sakit' %}selected{% endif %}>Izin / Sakit</option>
+                    <option value="Hadir" {% if today_presensi.presensi_status == 'Hadir' %}selected{% endif %}>Hadir</option>
+                    <option value="Tugas Luar" {% if today_presensi.presensi_status == 'Tugas Luar' %}selected{% endif %}>Tugas Luar</option>
+                    <option value="Izin / Sakit" {% if today_presensi.presensi_status == 'Izin / Sakit' %}selected{% endif %}>Izin / Sakit</option>
                   </select>
                 </div>
                 <div class="mb-3">
                   <label class="form-label small fw-semibold">Catatan Kegiatan</label>
-                  <textarea name="presensi_catatan" class="form-control" rows="3" placeholder="Contoh: Matching clerical SubSLS...">{{ day_data.presensi_catatan or '' }}</textarea>
+                  <textarea name="presensi_catatan" class="form-control" rows="3" placeholder="Contoh: Matching clerical SubSLS...">{{ today_presensi.presensi_catatan or '' }}</textarea>
                 </div>
               </form>
             </div>
@@ -1130,9 +1136,22 @@ async function deleteDailyFile(reportDate, itemType) {
   if (res.ok) window.location.reload();
 }
 
+const liveClockEl = document.getElementById('livePresensiClock');
+if (liveClockEl) {
+  const baseDateLabel = liveClockEl.textContent.trim();
+  const updateLiveClock = () => {
+    const now = new Date();
+    const hh = String(now.getHours()).padStart(2, '0');
+    const mm = String(now.getMinutes()).padStart(2, '0');
+    const ss = String(now.getSeconds()).padStart(2, '0');
+    liveClockEl.textContent = `${baseDateLabel} • ${hh}:${mm}:${ss}`;
+  };
+  updateLiveClock();
+  setInterval(updateLiveClock, 1000);
+}
+
 async function submitPresensi() {
   const fd = new FormData(document.getElementById('formPresensi'));
-  fd.append('report_date', document.getElementById('globalDate').value);
   const res = await fetch('/api/save-presensi', { method: 'POST', body: fd });
   const data = await res.json();
   alert(data.message);
