@@ -2,12 +2,23 @@
 <html lang="id">
 <head>
   <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Panel Admin — Kendali Mitra PES SE2026</title>
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <link href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.3/font/bootstrap-icons.css" rel="stylesheet">
   <style>
     body { background-color: #f4f6f9; }
-    .sidebar { min-height: 100vh; width: 255px; background: #0f172a; color: #fff; }
+    .sidebar {
+      position: sticky;
+      top: 0;
+      height: 100vh;
+      width: 255px;
+      flex-shrink: 0;
+      overflow-y: auto;
+      background: #0f172a;
+      color: #fff;
+    }
+    .main-content { min-width: 0; }
     .sidebar .nav-link { color: #cbd5e1; border-radius: 8px; margin-bottom: 6px; padding: 10px 14px; }
     .sidebar .nav-link.active, .sidebar .nav-link:hover { background: #16a34a; color: #fff; font-weight: 600; }
     .upload-overlay {
@@ -16,6 +27,58 @@
       display: none; align-items: center; justify-content: center; padding: 16px;
     }
     .upload-overlay.show { display: flex; }
+    .monitor-table th, .monitor-table td {
+      vertical-align: middle;
+      font-size: 11.5px;
+      padding: 6px 5px;
+    }
+    .monitor-table .sticky-col {
+      position: sticky;
+      left: 0;
+      z-index: 2;
+      background: #fff;
+      min-width: 215px;
+      max-width: 245px;
+      box-shadow: 2px 0 5px rgba(15, 23, 42, 0.08);
+    }
+    .monitor-table thead .sticky-col { z-index: 5; background: #f8fafc; }
+    .monitor-table tfoot .sticky-col { z-index: 3; background: #f1f5f9; }
+    .monitor-cell {
+      cursor: pointer;
+      min-width: 50px;
+      text-align: center;
+      white-space: nowrap;
+      user-select: none;
+    }
+    .monitor-cell:hover { filter: brightness(0.94); }
+    .monitor-today-col {
+      border-left: 2px solid #16a34a !important;
+      border-right: 2px solid #16a34a !important;
+    }
+    .table-lampiran th {
+      vertical-align: middle;
+      text-align: center;
+      font-size: 11.5px;
+      background-color: #f1f5f9;
+      white-space: nowrap;
+    }
+    .table-lampiran td {
+      font-size: 12px;
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+    .table-lampiran td.col-subsls {
+      white-space: normal;
+      min-width: 190px;
+    }
+    .mitra-link {
+      color: #0f172a;
+      text-decoration: none;
+    }
+    .mitra-link:hover {
+      color: #16a34a;
+      text-decoration: underline;
+    }
   </style>
 </head>
 <body>
@@ -29,6 +92,12 @@
         <div class="small text-light opacity-75">{{ user.email }}</div>
       </div>
       <nav class="nav flex-column">
+        <a class="nav-link {% if active_tab == 'monitoring' %}active{% endif %}" href="/admin?tab=monitoring">
+          <i class="bi bi-clipboard2-check me-2"></i> Monitoring Petugas
+        </a>
+        <a class="nav-link {% if active_tab == 'progress_harian' %}active{% endif %}" href="/admin?tab=progress_harian">
+          <i class="bi bi-graph-up-arrow me-2"></i> Monitoring Progress Harian
+        </a>
         <a class="nav-link {% if active_tab == 'users' %}active{% endif %}" href="/admin?tab=users">
           <i class="bi bi-people me-2"></i> Daftar Email & Petugas
         </a>
@@ -53,7 +122,7 @@
   </div>
 
   <!-- MAIN CONTENT ADMIN -->
-  <div class="flex-grow-1 p-4">
+  <div class="flex-grow-1 main-content p-4">
     {% if request.query_params.get('msg') == 'saved' %}
     <div class="alert alert-success py-2 small">Data berhasil disimpan ke database!</div>
     {% elif request.query_params.get('msg') == 'deleted' %}
@@ -75,9 +144,627 @@
     {% endif %}
 
     <!-- ============================================================ -->
+    <!-- TAB 0: MONITORING KELENGKAPAN ADMINISTRASI SEMUA PETUGAS     -->
+    <!-- ============================================================ -->
+    {% if active_tab == 'monitoring' and monitoring %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Monitoring Kelengkapan Administrasi Petugas</h4>
+        <span class="text-muted small">Perbandingan kelengkapan harian semua petugas (9 – 31 Desember 2026). Klik sel tanggal untuk melihat detail.</span>
+      </div>
+      <a href="/admin/monitoring/export-excel?monitor_view={{ monitoring.monitor_view }}{% if monitoring.filter_kab %}&filter_kab={{ monitoring.filter_kab }}{% endif %}"
+         class="btn btn-success btn-sm fw-semibold">
+        <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Monitoring
+      </a>
+    </div>
+
+    <!-- KPI CARDS RINGKASAN -->
+    <div class="row g-3 mb-3">
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Total Petugas</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-dark mb-0">{{ monitoring.summary.total_petugas }}</h3>
+              <span class="small text-muted">Hari ini lengkap: <strong class="text-success">{{ monitoring.summary.today_lengkap }}</strong></span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Rata-rata Presensi</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-success mb-0">{{ monitoring.summary.avg_presensi }}%</h3>
+              <span class="small text-muted">9–31 Des</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Rata-rata Foto Dokumentasi</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-primary mb-0">{{ monitoring.summary.avg_foto }}%</h3>
+              <span class="small text-muted">9–31 Des</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Rata-rata 3 File Matching</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-warning mb-0">{{ monitoring.summary.avg_file }}%</h3>
+              <span class="small text-muted">Usaha / Kel / Ind</span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- FILTER BAR & LEGENDA -->
+    <div class="card shadow-sm border-0 mb-3">
+      <div class="card-body py-2 px-3">
+        <form method="GET" action="/admin" class="row g-2 align-items-end">
+          <input type="hidden" name="tab" value="monitoring">
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Tampilan Indikator</label>
+            <select name="monitor_view" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="semua" {% if monitoring.monitor_view == 'semua' %}selected{% endif %}>Semua Kelengkapan (Presensi + Foto + 3 File = 5/5)</option>
+              <option value="presensi" {% if monitoring.monitor_view == 'presensi' %}selected{% endif %}>Presensi Harian saja</option>
+              <option value="foto" {% if monitoring.monitor_view == 'foto' %}selected{% endif %}>Foto Dokumentasi saja</option>
+              <option value="file" {% if monitoring.monitor_view == 'file' %}selected{% endif %}>3 File Matching (Usaha / Keluarga / Individu)</option>
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Filter Kabupaten/Kota</label>
+            <select name="filter_kab" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Kabupaten/Kota --</option>
+              {% for kab in monitoring.kab_list %}
+              <option value="{{ kab }}" {% if monitoring.filter_kab == kab %}selected{% endif %}>{{ kab }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Cari Nama Petugas</label>
+            <input type="text" id="monitorSearch" class="form-control form-control-sm" placeholder="Ketik nama atau email petugas...">
+          </div>
+        </form>
+        <div class="d-flex flex-wrap align-items-center gap-3 mt-2 pt-2 border-top small">
+          <span class="text-muted fw-semibold">Legenda:</span>
+          <span><span class="badge bg-success">&nbsp;✓&nbsp;</span> Lengkap ({% if monitoring.monitor_view == 'file' %}3/3{% elif monitoring.monitor_view == 'semua' %}5/5{% else %}Sudah{% endif %})</span>
+          {% if monitoring.monitor_view in ('semua', 'file') %}
+          <span><span class="badge bg-warning text-dark">1–{% if monitoring.monitor_view == 'file' %}2/3{% else %}4/5{% endif %}</span> Sebagian terisi</span>
+          {% endif %}
+          <span><span class="badge bg-light text-muted border">&nbsp;-&nbsp;</span> Belum diisi</span>
+          <span class="text-muted ms-auto"><i class="bi bi-hand-index-thumb me-1"></i>Klik kotak tanggal untuk detail & link Drive</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- MATRIKS PERBANDINGAN NAMA PETUGAS x TANGGAL (9 - 31 DES) -->
+    <div class="card shadow-sm border-0">
+      <div class="table-responsive" style="max-height: 70vh;">
+        <table class="table table-bordered table-sm monitor-table mb-0" id="monitorMatrixTable">
+          <thead class="table-light sticky-top" style="z-index: 4;">
+            <tr>
+              <th class="sticky-col px-2">Nama Petugas & Ringkasan</th>
+              {% for d in monitoring.dates %}
+              <th class="text-center {% if d.is_today %}bg-success-subtle text-success monitor-today-col{% endif %}" title="{{ d.full_label }}">
+                <div class="fw-bold">{{ d.day_num }}</div>
+                <div style="font-size: 10px;" class="fw-normal">{{ d.day_short }}</div>
+              </th>
+              {% endfor %}
+            </tr>
+          </thead>
+          <tbody>
+            {% for row in monitoring.matrix %}
+            {% set row_idx = loop.index0 %}
+            <tr class="js-monitor-row" data-search="{{ (row.nama_petugas ~ ' ' ~ row.email ~ ' ' ~ row.kabupaten_kota)|lower }}">
+              <td class="sticky-col px-2">
+                <div class="fw-semibold text-truncate" title="{{ row.nama_petugas }}">{{ loop.index }}. {{ row.nama_petugas }}</div>
+                <div class="text-muted text-truncate" style="font-size: 10.5px;">
+                  {{ row.kabupaten_kota }}{% if row.sls_count %} • {{ row.sls_count }} SLS{% endif %}
+                </div>
+                <div class="mt-1 d-flex flex-wrap gap-1" style="font-size: 10px;">
+                  <span class="badge bg-success-subtle text-success border">P: {{ row.pct_presensi }}%</span>
+                  <span class="badge bg-primary-subtle text-primary border">F: {{ row.pct_foto }}%</span>
+                  <span class="badge bg-warning-subtle text-dark border">M: {{ row.pct_file }}%</span>
+                </div>
+              </td>
+              {% for cell in row.cells %}
+              {% set is_today = monitoring.dates[loop.index0].is_today %}
+              {% if monitoring.monitor_view == 'presensi' %}
+                {% set cell_cls = 'bg-success text-white fw-bold' if cell.has_presensi else 'bg-light text-muted' %}
+                {% set cell_txt = '✓' if cell.has_presensi else '-' %}
+              {% elif monitoring.monitor_view == 'foto' %}
+                {% set cell_cls = 'bg-primary text-white fw-bold' if cell.has_foto else 'bg-light text-muted' %}
+                {% set cell_txt = '✓' if cell.has_foto else '-' %}
+              {% elif monitoring.monitor_view == 'file' %}
+                {% if cell.file_count == 3 %}
+                  {% set cell_cls = 'bg-success text-white fw-bold' %}
+                  {% set cell_txt = '3/3' %}
+                {% elif cell.file_count > 0 %}
+                  {% set cell_cls = 'bg-warning-subtle text-dark fw-semibold' %}
+                  {% set cell_txt = cell.file_count ~ '/3' %}
+                {% else %}
+                  {% set cell_cls = 'bg-light text-muted' %}
+                  {% set cell_txt = '-' %}
+                {% endif %}
+              {% else %}
+                {% if cell.score == 5 %}
+                  {% set cell_cls = 'bg-success text-white fw-bold' %}
+                  {% set cell_txt = '5/5' %}
+                {% elif cell.score > 0 %}
+                  {% set cell_cls = 'bg-warning-subtle text-dark fw-semibold' %}
+                  {% set cell_txt = cell.score ~ '/5' %}
+                {% else %}
+                  {% set cell_cls = 'bg-light text-muted' %}
+                  {% set cell_txt = '-' %}
+                {% endif %}
+              {% endif %}
+              <td class="monitor-cell {{ cell_cls }} {% if is_today %}monitor-today-col{% endif %}"
+                  onclick="openMonitorDetail({{ row_idx }}, {{ loop.index0 }})"
+                  title="{{ row.nama_petugas }} — {{ cell.full_label }} ({{ cell.score }}/5)">
+                {{ cell_txt }}{% if cell.has_incomplete %}<span class="text-danger ms-1" title="Ada file belum lengkap">!</span>{% endif %}
+              </td>
+              {% endfor %}
+            </tr>
+            {% else %}
+            <tr>
+              <td colspan="{{ monitoring.dates|length + 1 }}" class="text-center text-muted py-4">
+                Belum ada petugas yang terdaftar.
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+          {% if monitoring.matrix %}
+          <tfoot class="table-light fw-bold">
+            <tr>
+              <td class="sticky-col px-2 small">
+                {% if monitoring.monitor_view == 'presensi' %}Total Presensi / Tanggal
+                {% elif monitoring.monitor_view == 'foto' %}Total Foto / Tanggal
+                {% elif monitoring.monitor_view == 'file' %}Total 3 File Lengkap / Tanggal
+                {% else %}Total Lengkap (5/5) / Tanggal{% endif %}
+              </td>
+              {% for d in monitoring.dates %}
+              {% set dtot = monitoring.date_totals[d.iso_date] %}
+              {% if monitoring.monitor_view == 'presensi' %}{% set v = dtot.presensi %}
+              {% elif monitoring.monitor_view == 'foto' %}{% set v = dtot.foto %}
+              {% elif monitoring.monitor_view == 'file' %}{% set v = dtot.file_3 %}
+              {% else %}{% set v = dtot.lengkap_5 %}{% endif %}
+              <td class="text-center {% if d.is_today %}bg-success-subtle text-success monitor-today-col{% endif %}">
+                {{ v }}/{{ monitoring.summary.total_petugas }}
+              </td>
+              {% endfor %}
+            </tr>
+          </tfoot>
+          {% endif %}
+        </table>
+      </div>
+    </div>
+
+    <script id="monitorDataJson" type="application/json">{{ monitoring.matrix | tojson }}</script>
+
+    <!-- MODAL DETAIL KELENGKAPAN PETUGAS PER TANGGAL -->
+    <div class="modal fade" id="monitorDetailModal" tabindex="-1" aria-hidden="true">
+      <div class="modal-dialog">
+        <div class="modal-content">
+          <div class="modal-header bg-light py-2">
+            <div>
+              <h6 class="modal-title fw-bold mb-0" id="mdTitle">Detail Kelengkapan</h6>
+              <div class="small text-muted" id="mdSubtitle"></div>
+            </div>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body small" id="mdBody"></div>
+          <div class="modal-footer py-2 d-flex justify-content-between">
+            <a href="#" id="mdEditLink" class="btn btn-outline-primary btn-sm fw-semibold">
+              <i class="bi bi-database-gear me-1"></i> Lihat / Edit di Database Harian
+            </a>
+            <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Tutup</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
+    <!-- TAB 0B: MONITORING PROGRESS HARIAN (TARGET USAHA/IND/KEL)    -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'progress_harian' and mitra_detail %}
+    <!-- VIEW DETAIL: PROGRESS HARIAN 1 MITRA -->
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <a href="/admin?tab=progress_harian" class="btn btn-outline-secondary btn-sm mb-2">
+          <i class="bi bi-arrow-left me-1"></i> Kembali ke Daftar Semua Mitra
+        </a>
+        <h4 class="fw-bold mb-0">Progress Harian — {{ mitra_detail.user.nama_petugas }}</h4>
+        <div class="text-muted small">
+          {{ mitra_detail.user.email }} • {{ mitra_detail.user.kabupaten_kota }}
+          {% if mitra_detail.user.nik %} • NIK: {{ mitra_detail.user.nik }}{% endif %}
+          {% if mitra_detail.user.sobat_id %} • SOBAT: {{ mitra_detail.user.sobat_id }}{% endif %}
+          {% if mitra_detail.sls_count %} • <strong>{{ mitra_detail.sls_count }} SLS</strong>{% endif %}
+        </div>
+      </div>
+      <div class="d-flex gap-2">
+        <a href="/api/export-clerical-excel?target_user_id={{ mitra_detail.user.id }}&mode={{ mitra_detail.view_mode }}{% if mitra_detail.filter_date %}&filter_date={{ mitra_detail.filter_date }}{% endif %}"
+           class="btn btn-success btn-sm fw-semibold">
+          <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Mitra Ini
+        </a>
+      </div>
+    </div>
+
+    <!-- RINGKASAN PROGRES TERBARU MITRA -->
+    {% if mitra_detail.latest %}
+    <div class="row g-3 mb-3">
+      {% for cat_key, cat_label, bar_cls in [('usaha', 'Usaha', 'bg-success'), ('individu', 'Individu', 'bg-primary'), ('keluarga', 'Keluarga', 'bg-warning')] %}
+      {% set p = mitra_detail.latest[cat_key] %}
+      <div class="col-md-4">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="d-flex justify-content-between align-items-center small text-muted fw-semibold">
+              <span>Progres {{ cat_label }} ({{ mitra_detail.latest.tanggal_indo }})</span>
+              <span>SubSLS: {{ p.selesai_subsls }}/{{ p.target_subsls }}</span>
+            </div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold mb-0">{{ p.pct_selesai }}%</h3>
+              <span class="small text-muted">{{ p.selesai }} / {{ p.target }} muatan</span>
+            </div>
+            <div class="progress mt-2" style="height: 7px;">
+              <div class="progress-bar {{ bar_cls }}" style="width: {{ p.pct_selesai }}%;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <!-- TABEL TREN PERBANDINGAN PROGRES PER TANGGAL -->
+    <div class="card shadow-sm border-0 mb-4">
+      <div class="card-header bg-white py-2 fw-bold small">
+        <i class="bi bi-calendar3 me-1 text-success"></i> Ringkasan Progres Harian per Tanggal
+      </div>
+      <div class="table-responsive">
+        <table class="table table-bordered table-hover table-sm align-middle mb-0 small">
+          <thead class="table-light text-center">
+            <tr>
+              <th>Tanggal</th>
+              <th>Usaha (Selesai / Target)</th>
+              <th>Individu (Selesai / Target)</th>
+              <th>Keluarga (Selesai / Target)</th>
+              <th>Total % Selesai</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for tr in mitra_detail.trend %}
+            <tr>
+              <td class="fw-semibold text-nowrap">{{ tr.tanggal_indo }}</td>
+              <td>
+                {% if tr.usaha.has_data %}
+                  <div class="d-flex justify-content-between">
+                    <strong>{{ tr.usaha.pct_selesai }}%</strong>
+                    <span class="text-muted">{{ tr.usaha.selesai }} / {{ tr.usaha.target }}</span>
+                  </div>
+                  <div class="progress" style="height: 5px;"><div class="progress-bar bg-success" style="width: {{ tr.usaha.pct_selesai }}%;"></div></div>
+                {% else %}<span class="text-muted">-</span>{% endif %}
+              </td>
+              <td>
+                {% if tr.individu.has_data %}
+                  <div class="d-flex justify-content-between">
+                    <strong>{{ tr.individu.pct_selesai }}%</strong>
+                    <span class="text-muted">{{ tr.individu.selesai }} / {{ tr.individu.target }}</span>
+                  </div>
+                  <div class="progress" style="height: 5px;"><div class="progress-bar bg-primary" style="width: {{ tr.individu.pct_selesai }}%;"></div></div>
+                {% else %}<span class="text-muted">-</span>{% endif %}
+              </td>
+              <td>
+                {% if tr.keluarga.has_data %}
+                  <div class="d-flex justify-content-between">
+                    <strong>{{ tr.keluarga.pct_selesai }}%</strong>
+                    <span class="text-muted">{{ tr.keluarga.selesai }} / {{ tr.keluarga.target }}</span>
+                  </div>
+                  <div class="progress" style="height: 5px;"><div class="progress-bar bg-warning" style="width: {{ tr.keluarga.pct_selesai }}%;"></div></div>
+                {% else %}<span class="text-muted">-</span>{% endif %}
+              </td>
+              <td class="text-center fw-bold text-success">{{ tr.pct_total }}%</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="text-center text-muted py-3">Mitra ini belum mengupload data progress clerical.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- FILTER DETAIL LAMPIRAN 3 MITRA -->
+    <div class="card shadow-sm border-0 mb-3">
+      <div class="card-body py-2 px-3">
+        <form method="GET" action="/admin" class="row g-2 align-items-end">
+          <input type="hidden" name="tab" value="progress_harian">
+          <input type="hidden" name="detail_user_id" value="{{ mitra_detail.user.id }}">
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Filter Tanggal</label>
+            <select name="filter_date" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Tanggal ({{ mitra_detail.dates|length }} hari) --</option>
+              {% for dt in mitra_detail.dates %}
+              <option value="{{ dt.iso_date }}" {% if mitra_detail.filter_date == dt.iso_date %}selected{% endif %}>{{ dt.label }} ({{ dt.iso_date }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Mode Tampilan Tabel</label>
+            <select name="mode" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="detail" {% if mitra_detail.view_mode == 'detail' %}selected{% endif %}>Detail per SubSLS (Lampiran 3)</option>
+              <option value="rekap" {% if mitra_detail.view_mode == 'rekap' %}selected{% endif %}>Rekap Total per Tanggal</option>
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Jenis Data</label>
+            <select name="jenis" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="semua" {% if mitra_detail.jenis_filter == 'semua' %}selected{% endif %}>Semua (Usaha, Individu, Keluarga)</option>
+              <option value="usaha" {% if mitra_detail.jenis_filter == 'usaha' %}selected{% endif %}>Matching Clerical Usaha</option>
+              <option value="individu" {% if mitra_detail.jenis_filter == 'individu' %}selected{% endif %}>Matching Clerical Individu</option>
+              <option value="keluarga" {% if mitra_detail.jenis_filter == 'keluarga' %}selected{% endif %}>Matching Clerical Keluarga</option>
+            </select>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- TABEL DETAIL LAMPIRAN 3 PER KATEGORI -->
+    {% for sec in mitra_detail.sections %}
+      {% if mitra_detail.jenis_filter == 'semua' or mitra_detail.jenis_filter == sec.key %}
+      <div class="card shadow-sm border-0 mb-4">
+        <div class="card-header bg-white py-2 d-flex justify-content-between align-items-center">
+          <h6 class="fw-bold text-success mb-0"><i class="bi bi-table me-1"></i> {{ sec.title }}</h6>
+          <span class="badge {% if sec.date_count > 0 %}bg-success{% else %}bg-secondary{% endif %}">{{ sec.date_count }} Hari Terdata</span>
+        </div>
+        <div class="card-body p-3">
+          <div class="table-responsive mb-3">
+            <table class="table table-bordered table-hover table-sm table-lampiran mb-0">
+              <thead>
+                <tr>
+                  <th rowspan="2">Tanggal</th>
+                  <th rowspan="2">SubSLS</th>
+                  <th rowspan="2">{{ sec.target_label }}</th>
+                  <th colspan="2">Match</th>
+                  <th colspan="2">Mungkin Match</th>
+                  <th colspan="2">Hanya ada di PES</th>
+                  <th colspan="2">Hanya ada di SE</th>
+                  <th colspan="2">Belum Clerical</th>
+                  <th colspan="2">Approved</th>
+                  <th colspan="2">Rejected</th>
+                </tr>
+                <tr>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                  <th>Jumlah</th><th>Persentase</th>
+                </tr>
+              </thead>
+              <tbody>
+                {% for r in sec.detail_rows %}
+                <tr class="{% if r.is_total %}table-success fw-semibold{% endif %}">
+                  <td>
+                    {{ r.tanggal_indo }}
+                    {% if r.file_source == 'pdf' %}<span class="badge bg-danger-subtle text-danger border ms-1" style="font-size: 10px;">PDF</span>
+                    {% elif r.file_source == 'excel' %}<span class="badge bg-success-subtle text-success border ms-1" style="font-size: 10px;">EXCEL</span>{% endif %}
+                  </td>
+                  <td class="col-subsls">{{ r.wilayah }}</td>
+                  <td class="text-end">{{ r.target }}</td>
+                  <td class="text-end">{{ r.match_qty }}</td><td class="text-end">{{ r.match_pct }}</td>
+                  <td class="text-end">{{ r.mungkin_qty }}</td><td class="text-end">{{ r.mungkin_pct }}</td>
+                  <td class="text-end">{{ r.pes_qty }}</td><td class="text-end">{{ r.pes_pct }}</td>
+                  <td class="text-end">{{ r.se_qty }}</td><td class="text-end">{{ r.se_pct }}</td>
+                  <td class="text-end">{{ r.belum_qty }}</td><td class="text-end">{{ r.belum_pct }}</td>
+                  <td class="text-end">{{ r.app_qty }}</td><td class="text-end">{{ r.app_pct }}</td>
+                  <td class="text-end">{{ r.rej_qty }}</td><td class="text-end">{{ r.rej_pct }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="17" class="text-center text-muted py-3">Belum ada data {{ sec.title }}.</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+          <div class="small fw-semibold text-muted mb-1">Ringkasan SubSLS — {{ sec.title }}</div>
+          <div class="table-responsive" style="max-width: 720px;">
+            <table class="table table-bordered table-sm table-lampiran mb-0">
+              <thead>
+                <tr>
+                  <th rowspan="2">Tanggal</th>
+                  <th rowspan="2">Target SubSLS</th>
+                  <th colspan="2">Selesai Clerical</th>
+                  <th colspan="2">Belum Selesai</th>
+                </tr>
+                <tr><th>Jumlah</th><th>Persentase</th><th>Jumlah</th><th>Persentase</th></tr>
+              </thead>
+              <tbody>
+                {% for s in sec.subsls_rows %}
+                <tr>
+                  <td>{{ s.tanggal_indo }}</td>
+                  <td class="text-end fw-semibold">{{ s.target_subsls }}</td>
+                  <td class="text-end text-success fw-semibold">{{ s.selesai_qty }}</td>
+                  <td class="text-end text-success">{{ s.selesai_pct }}</td>
+                  <td class="text-end text-danger">{{ s.belum_subsls_qty }}</td>
+                  <td class="text-end text-danger">{{ s.belum_subsls_pct }}</td>
+                </tr>
+                {% else %}
+                <tr><td colspan="6" class="text-center text-muted py-2">Belum ada data SubSLS.</td></tr>
+                {% endfor %}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+      {% endif %}
+    {% endfor %}
+
+    {% elif active_tab == 'progress_harian' and progress_harian %}
+    <!-- VIEW LIST: PERBANDINGAN TARGET USAHA, INDIVIDU, KELUARGA SEMUA MITRA -->
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Monitoring Progress Harian Mitra</h4>
+        <span class="text-muted small">Perbandingan target dan persentase selesai Usaha, Individu, dan Keluarga. Klik nama mitra untuk melihat detail progress harian.</span>
+      </div>
+      <a href="/admin/progress-harian/export-excel{% if progress_harian.filter_kab %}?filter_kab={{ progress_harian.filter_kab }}{% endif %}"
+         class="btn btn-success btn-sm fw-semibold">
+        <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Progress
+      </a>
+    </div>
+
+    <!-- 4 KPI CARDS -->
+    <div class="row g-3 mb-3">
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Mitra Melapor / Total</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-dark mb-0">{{ progress_harian.summary.mitra_aktif }} / {{ progress_harian.summary.total_mitra }}</h3>
+              <span class="badge bg-success-subtle text-success">Total {{ progress_harian.summary.overall_pct }}%</span>
+            </div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Total Progres Usaha</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-success mb-0">{{ progress_harian.summary.usaha_pct }}%</h3>
+              <span class="small text-muted">{{ progress_harian.summary.usaha_selesai }} / {{ progress_harian.summary.usaha_target }}</span>
+            </div>
+            <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-success" style="width: {{ progress_harian.summary.usaha_pct }}%;"></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Total Progres Individu</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-primary mb-0">{{ progress_harian.summary.individu_pct }}%</h3>
+              <span class="small text-muted">{{ progress_harian.summary.individu_selesai }} / {{ progress_harian.summary.individu_target }}</span>
+            </div>
+            <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-primary" style="width: {{ progress_harian.summary.individu_pct }}%;"></div></div>
+          </div>
+        </div>
+      </div>
+      <div class="col-6 col-lg-3">
+        <div class="card shadow-sm border-0 h-100">
+          <div class="card-body py-3">
+            <div class="text-muted small fw-semibold">Total Progres Keluarga</div>
+            <div class="d-flex align-items-baseline justify-content-between mt-1">
+              <h3 class="fw-bold text-warning mb-0">{{ progress_harian.summary.keluarga_pct }}%</h3>
+              <span class="small text-muted">{{ progress_harian.summary.keluarga_selesai }} / {{ progress_harian.summary.keluarga_target }}</span>
+            </div>
+            <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-warning" style="width: {{ progress_harian.summary.keluarga_pct }}%;"></div></div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- FILTER BAR -->
+    <div class="card shadow-sm border-0 mb-3">
+      <div class="card-body py-2 px-3">
+        <form method="GET" action="/admin" class="row g-2 align-items-end">
+          <input type="hidden" name="tab" value="progress_harian">
+          <div class="col-md-5">
+            <label class="form-label small fw-semibold mb-1">Filter Kabupaten/Kota</label>
+            <select name="filter_kab" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Kabupaten/Kota --</option>
+              {% for kab in progress_harian.kab_list %}
+              <option value="{{ kab }}" {% if progress_harian.filter_kab == kab %}selected{% endif %}>{{ kab }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-7">
+            <label class="form-label small fw-semibold mb-1">Cari Nama Mitra</label>
+            <input type="text" id="progressMitraSearch" class="form-control form-control-sm" placeholder="Ketik nama, email, atau kabupaten mitra...">
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- TABEL DAFTAR MITRA & PERBANDINGAN TARGET USAHA / INDIVIDU / KELUARGA -->
+    <div class="card shadow-sm border-0">
+      <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+          <thead class="table-light">
+            <tr>
+              <th style="width: 40px;">No</th>
+              <th>Nama Mitra</th>
+              <th style="min-width: 175px;">Target & % Usaha</th>
+              <th style="min-width: 175px;">Target & % Individu</th>
+              <th style="min-width: 175px;">Target & % Keluarga</th>
+              <th style="min-width: 120px;" class="text-center">% Selesai Total</th>
+              <th class="text-end">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for m in progress_harian.mitra_list %}
+            <tr class="js-progress-mitra-row" data-search="{{ (m.nama_petugas ~ ' ' ~ m.email ~ ' ' ~ m.kabupaten_kota)|lower }}">
+              <td class="text-muted">{{ loop.index }}</td>
+              <td>
+                <a href="/admin?tab=progress_harian&detail_user_id={{ m.id }}" class="fw-bold mitra-link d-block">
+                  {{ m.nama_petugas }}
+                </a>
+                <div class="text-muted" style="font-size: 11px;">
+                  {{ m.kabupaten_kota }}{% if m.sls_count %} • {{ m.sls_count }} SLS{% endif %} • Update: {{ m.latest_date_label }}
+                </div>
+              </td>
+              {% for cat_key, bar_cls in [('usaha', 'bg-success'), ('individu', 'bg-primary'), ('keluarga', 'bg-warning')] %}
+              {% set p = m[cat_key] %}
+              <td>
+                {% if p.has_data %}
+                  <div class="d-flex justify-content-between align-items-baseline">
+                    <span class="fw-bold">{{ p.pct_selesai }}%</span>
+                    <span class="text-muted" style="font-size: 11px;">{{ p.selesai }} / {{ p.target }}</span>
+                  </div>
+                  <div class="progress my-1" style="height: 6px;">
+                    <div class="progress-bar {{ bar_cls }}" style="width: {{ p.pct_selesai }}%;"></div>
+                  </div>
+                  <div class="text-muted" style="font-size: 10.5px;">SubSLS: {{ p.selesai_subsls }}/{{ p.target_subsls }} ({{ p.pct_subsls }}%)</div>
+                {% else %}
+                  <span class="text-muted fst-italic">Belum ada data</span>
+                {% endif %}
+              </td>
+              {% endfor %}
+              <td class="text-center">
+                {% if m.total_target > 0 %}
+                  <span class="badge {% if m.pct_total >= 100 %}bg-success{% elif m.pct_total >= 50 %}bg-primary{% elif m.pct_total > 0 %}bg-warning text-dark{% else %}bg-secondary{% endif %} fs-6">
+                    {{ m.pct_total }}%
+                  </span>
+                  <div class="text-muted mt-1" style="font-size: 10.5px;">{{ m.days_reported }} hari</div>
+                {% else %}
+                  <span class="badge bg-light text-muted border">0%</span>
+                {% endif %}
+              </td>
+              <td class="text-end text-nowrap">
+                <a href="/admin?tab=progress_harian&detail_user_id={{ m.id }}" class="btn btn-sm btn-outline-success fw-semibold">
+                  <i class="bi bi-bar-chart-line me-1"></i> Progress Harian
+                </a>
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="7" class="text-center text-muted py-4">Belum ada mitra yang terdaftar.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- ============================================================ -->
     <!-- TAB 1: KELOLA DAFTAR EMAIL & PETUGAS                         -->
     <!-- ============================================================ -->
-    {% if active_tab == 'users' %}
+    {% elif active_tab == 'users' %}
     <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
       <div>
         <h4 class="fw-bold mb-0">Daftar Email Petugas & Admin</h4>
@@ -755,6 +1442,86 @@ async function adminConfirmExcel(targetUserId, reportDate, category, confirmed) 
 
 const cellPreviewModalEl = document.getElementById('cellPreviewModal');
 const cellPreviewModal = cellPreviewModalEl ? new bootstrap.Modal(cellPreviewModalEl) : null;
+const monitorDetailModalEl = document.getElementById('monitorDetailModal');
+const monitorDetailModal = monitorDetailModalEl ? new bootstrap.Modal(monitorDetailModalEl) : null;
+let monitorMatrixData = [];
+try {
+  const mEl = document.getElementById('monitorDataJson');
+  if (mEl) monitorMatrixData = JSON.parse(mEl.textContent || '[]');
+} catch (_) {}
+
+const monitorSearchEl = document.getElementById('monitorSearch');
+if (monitorSearchEl) {
+  monitorSearchEl.addEventListener('input', () => {
+    const q = monitorSearchEl.value.trim().toLowerCase();
+    document.querySelectorAll('.js-monitor-row').forEach((tr) => {
+      const hay = tr.dataset.search || '';
+      tr.style.display = !q || hay.includes(q) ? '' : 'none';
+    });
+  });
+}
+
+const progressMitraSearchEl = document.getElementById('progressMitraSearch');
+if (progressMitraSearchEl) {
+  progressMitraSearchEl.addEventListener('input', () => {
+    const q = progressMitraSearchEl.value.trim().toLowerCase();
+    document.querySelectorAll('.js-progress-mitra-row').forEach((tr) => {
+      const hay = tr.dataset.search || '';
+      tr.style.display = !q || hay.includes(q) ? '' : 'none';
+    });
+  });
+}
+
+function _escHtml(s) {
+  return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function openMonitorDetail(rowIdx, cellIdx) {
+  const row = monitorMatrixData[rowIdx];
+  if (!row || !monitorDetailModal) return;
+  const c = row.cells[cellIdx];
+  if (!c) return;
+
+  document.getElementById('mdTitle').textContent = row.nama_petugas;
+  document.getElementById('mdSubtitle').textContent = `${c.full_label} • ${row.kabupaten_kota} (${c.score}/5 lengkap)`;
+  document.getElementById('mdEditLink').href = `/admin?tab=database&filter_user_id=${row.id}`;
+
+  const renderFileRow = (label, has, src, url, needsConfirm) => {
+    if (!has) return `<li class="list-group-item d-flex justify-content-between align-items-center"><span>${label}</span><span class="badge bg-secondary">Belum Upload</span></li>`;
+    const srcBadge = src ? `<span class="badge ${src === 'pdf' ? 'bg-danger-subtle text-danger' : 'bg-success-subtle text-success'} border ms-1">${_escHtml(src.toUpperCase())}</span>` : '';
+    const warnBadge = needsConfirm ? `<span class="badge bg-warning text-dark ms-1">Belum Lengkap</span>` : '';
+    const link = url ? `<a href="${_escHtml(url)}" target="_blank" class="ms-2 text-decoration-none"><i class="bi bi-link-45deg"></i>Drive</a>` : '';
+    return `<li class="list-group-item d-flex justify-content-between align-items-center flex-wrap gap-1">
+      <span>${label}${srcBadge}${warnBadge}</span>
+      <span><span class="badge bg-success">Sudah</span>${link}</span>
+    </li>`;
+  };
+
+  const presHtml = c.has_presensi
+    ? `<span class="badge bg-success">${_escHtml(c.presensi_status)}</span> <span class="text-muted">(${_escHtml(c.presensi_jam || '-')})</span>${c.presensi_catatan ? `<div class="text-muted mt-1">${_escHtml(c.presensi_catatan)}</div>` : ''}`
+    : `<span class="badge bg-danger">Belum Presensi</span>`;
+
+  const fotoHtml = c.has_foto
+    ? `<span class="badge bg-success">Sudah Upload</span>${c.foto_drive_url ? ` <a href="${_escHtml(c.foto_drive_url)}" target="_blank" class="ms-2 text-decoration-none"><i class="bi bi-link-45deg"></i>Lihat Foto di Drive</a>` : ''}`
+    : `<span class="badge bg-secondary">Belum Upload</span>`;
+
+  document.getElementById('mdBody').innerHTML = `
+    <ul class="list-group list-group-flush border rounded">
+      <li class="list-group-item d-flex justify-content-between align-items-start gap-2">
+        <span class="fw-semibold">1. Presensi</span>
+        <div class="text-end">${presHtml}</div>
+      </li>
+      <li class="list-group-item d-flex justify-content-between align-items-center">
+        <span class="fw-semibold">2. Foto Dokumentasi</span>
+        <div>${fotoHtml}</div>
+      </li>
+      ${renderFileRow('3a. File Matching Usaha', c.has_usaha, c.usaha_source, c.usaha_drive_url, c.usaha_needs_confirm)}
+      ${renderFileRow('3b. File Matching Keluarga', c.has_keluarga, c.keluarga_source, c.keluarga_drive_url, c.keluarga_needs_confirm)}
+      ${renderFileRow('3c. File Matching Individu', c.has_individu, c.individu_source, c.individu_drive_url, c.individu_needs_confirm)}
+    </ul>
+  `;
+  monitorDetailModal.show();
+}
 
 function showCellPreview(val) {
   if (!cellPreviewModal) return;

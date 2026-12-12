@@ -846,15 +846,25 @@ async def dashboard(
 async def export_clerical_excel(
     filter_date: Optional[str] = None,
     mode: str = "detail",
+    target_user_id: Optional[int] = None,
     session_token: Optional[str] = Cookie(default=None)
 ):
     user = get_current_user(session_token)
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
+    target_user = user
+    if target_user_id and user["role"] == "admin":
+        conn = get_db()
+        row = conn.execute("SELECT * FROM users WHERE id = ?", (target_user_id,)).fetchone()
+        conn.close()
+        if not row:
+            raise HTTPException(status_code=404, detail="User tidak ditemukan")
+        target_user = dict(row)
+
     clean_mode = "rekap" if mode == "rekap" else "detail"
     clean_filter_date = filter_date.strip() if filter_date and filter_date.strip() else None
-    sections, _ = build_clerical_progress(user["id"], filter_date=clean_filter_date, mode=clean_mode)
+    sections, _ = build_clerical_progress(target_user["id"], filter_date=clean_filter_date, mode=clean_mode)
 
     buf = io.BytesIO()
     with pd.ExcelWriter(buf, engine="openpyxl") as writer:
@@ -898,12 +908,348 @@ async def export_clerical_excel(
             ]
             pd.DataFrame(sub_records).to_excel(writer, index=False, sheet_name=f"SubSLS_{sec['key'].capitalize()}")
 
-    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", user["nama_petugas"])
+    safe_name = re.sub(r"[^a-zA-Z0-9_-]", "_", target_user["nama_petugas"])
     return Response(
         content=buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="Progress_Harian_Clerical_{safe_name}.xlsx"'},
     )
+
+
+HARI_SHORT_ID = ["Sen", "Sel", "Rab", "Kam", "Jum", "Sab", "Min"]
+
+
+def build_admin_monitoring(filter_kab: str = "", monitor_view: str = "semua"):
+    conn = get_db()
+    petugas_rows = [dict(r) for r in conn.execute(
+        "SELECT id, email, nama_petugas, nik, sobat_id, sls_dikerjakan, role, provinsi, kabupaten_kota FROM users WHERE role != 'admin' ORDER BY nama_petugas ASC"
+    ).fetchall()]
+    all_daily = conn.execute("SELECT * FROM daily_admin").fetchall()
+    conn.close()
+
+    kab_list = sorted({(u.get("kabupaten_kota") or "").strip() for u in petugas_rows if (u.get("kabupaten_kota") or "").strip()})
+    if filter_kab:
+        petugas_rows = [u for u in petugas_rows if (u.get("kabupaten_kota") or "").strip().lower() == filter_kab.strip().lower()]
+
+    daily_map = {(r["user_id"], r["report_date"]): dict(r) for r in all_daily}
+
+    start_d = date(2026, 12, 9)
+    end_d = date(2026, 12, 31)
+    today_iso = date.today().isoformat()
+    dates = []
+    cur = start_d
+    while cur <= end_d:
+        iso = cur.isoformat()
+        dates.append({
+            "iso_date": iso,
+            "day_num": cur.day,
+            "day_short": HARI_SHORT_ID[cur.weekday()],
+            "label": f"{cur.day} Des",
+            "full_label": f"{HARI_ID[cur.weekday()]}, {cur.day} Desember 2026",
+            "is_today": iso == today_iso,
+        })
+        cur += timedelta(days=1)
+
+    total_days = len(dates)
+    date_totals = {
+        d["iso_date"]: {"lengkap_5": 0, "presensi": 0, "foto": 0, "file_3": 0}
+        for d in dates
+    }
+
+    matrix = []
+    sum_pct_pres = 0.0
+    sum_pct_foto = 0.0
+    sum_pct_file = 0.0
+
+    for u in petugas_rows:
+        uid = u["id"]
+        cells = []
+        cnt_pres = 0
+        cnt_foto = 0
+        cnt_file = 0
+        cnt_lengkap = 0
+
+        for d in dates:
+            iso = d["iso_date"]
+            rec = daily_map.get((uid, iso), {})
+            has_pres = bool(rec.get("presensi_status"))
+            has_foto = bool(rec.get("foto_local_path") or rec.get("foto_drive_url"))
+            has_u = bool(rec.get("usaha_json"))
+            has_k = bool(rec.get("keluarga_json"))
+            has_i = bool(rec.get("individu_json"))
+
+            u_needs = has_u and not bool(rec.get("usaha_excel_confirmed")) and is_matching_rows_incomplete(_parse_json_rows(rec.get("usaha_json")))
+            k_needs = has_k and not bool(rec.get("keluarga_excel_confirmed")) and is_matching_rows_incomplete(_parse_json_rows(rec.get("keluarga_json")))
+            i_needs = has_i and not bool(rec.get("individu_excel_confirmed")) and is_matching_rows_incomplete(_parse_json_rows(rec.get("individu_json")))
+
+            f_cnt = int(has_u) + int(has_k) + int(has_i)
+            score = int(has_pres) + int(has_foto) + f_cnt
+
+            if has_pres:
+                cnt_pres += 1
+                date_totals[iso]["presensi"] += 1
+            if has_foto:
+                cnt_foto += 1
+                date_totals[iso]["foto"] += 1
+            cnt_file += f_cnt
+            if f_cnt == 3:
+                date_totals[iso]["file_3"] += 1
+            if score == 5:
+                cnt_lengkap += 1
+                date_totals[iso]["lengkap_5"] += 1
+
+            cells.append({
+                "iso_date": iso,
+                "full_label": d["full_label"],
+                "has_presensi": has_pres,
+                "presensi_status": rec.get("presensi_status") or "",
+                "presensi_jam": rec.get("presensi_jam") or "",
+                "presensi_catatan": rec.get("presensi_catatan") or "",
+                "has_foto": has_foto,
+                "foto_drive_url": rec.get("foto_drive_url") or "",
+                "has_usaha": has_u,
+                "usaha_source": rec.get("usaha_source") or "",
+                "usaha_drive_url": rec.get("usaha_drive_url") or "",
+                "usaha_needs_confirm": u_needs,
+                "has_keluarga": has_k,
+                "keluarga_source": rec.get("keluarga_source") or "",
+                "keluarga_drive_url": rec.get("keluarga_drive_url") or "",
+                "keluarga_needs_confirm": k_needs,
+                "has_individu": has_i,
+                "individu_source": rec.get("individu_source") or "",
+                "individu_drive_url": rec.get("individu_drive_url") or "",
+                "individu_needs_confirm": i_needs,
+                "file_count": f_cnt,
+                "score": score,
+                "has_incomplete": u_needs or k_needs or i_needs,
+            })
+
+        pct_pres = round(cnt_pres / total_days * 100, 1) if total_days else 0.0
+        pct_foto = round(cnt_foto / total_days * 100, 1) if total_days else 0.0
+        pct_file = round(cnt_file / (total_days * 3) * 100, 1) if total_days else 0.0
+        pct_lengkap = round(cnt_lengkap / total_days * 100, 1) if total_days else 0.0
+
+        sum_pct_pres += pct_pres
+        sum_pct_foto += pct_foto
+        sum_pct_file += pct_file
+
+        matrix.append({
+            "id": uid,
+            "nama_petugas": u["nama_petugas"],
+            "email": u["email"],
+            "kabupaten_kota": u.get("kabupaten_kota") or "-",
+            "sls_count": len(extract_sls_codes(u.get("sls_dikerjakan"))),
+            "cnt_presensi": cnt_pres,
+            "cnt_foto": cnt_foto,
+            "cnt_file": cnt_file,
+            "cnt_lengkap": cnt_lengkap,
+            "pct_presensi": pct_pres,
+            "pct_foto": pct_foto,
+            "pct_file": pct_file,
+            "pct_lengkap": pct_lengkap,
+            "cells": cells,
+        })
+
+    n_petugas = len(matrix)
+    summary = {
+        "total_petugas": n_petugas,
+        "total_days": total_days,
+        "avg_presensi": round(sum_pct_pres / n_petugas, 1) if n_petugas else 0.0,
+        "avg_foto": round(sum_pct_foto / n_petugas, 1) if n_petugas else 0.0,
+        "avg_file": round(sum_pct_file / n_petugas, 1) if n_petugas else 0.0,
+        "today_iso": today_iso,
+        "today_presensi": date_totals.get(today_iso, {}).get("presensi", 0),
+        "today_lengkap": date_totals.get(today_iso, {}).get("lengkap_5", 0),
+    }
+
+    return {
+        "dates": dates,
+        "matrix": matrix,
+        "date_totals": date_totals,
+        "summary": summary,
+        "kab_list": kab_list,
+        "filter_kab": filter_kab,
+        "monitor_view": monitor_view if monitor_view in ("semua", "presensi", "foto", "file") else "semua",
+    }
+
+
+def _calc_cat_progress(rows: list[dict], last_date: str = "") -> dict:
+    if not rows:
+        return {
+            "has_data": False,
+            "last_date": "",
+            "last_date_label": "-",
+            "target": 0,
+            "selesai": 0,
+            "belum": 0,
+            "pct_selesai": 0.0,
+            "match_qty": 0,
+            "pes_qty": 0,
+            "se_qty": 0,
+            "target_subsls": 0,
+            "selesai_subsls": 0,
+            "pct_subsls": 0.0,
+        }
+    t_target = sum(r.get("target", 0) for r in rows)
+    t_belum = sum(r.get("belum_qty", 0) for r in rows)
+    t_selesai = max(0, t_target - t_belum)
+    t_match = sum(r.get("match_qty", 0) for r in rows)
+    t_pes = sum(r.get("pes_qty", 0) for r in rows)
+    t_se = sum(r.get("se_qty", 0) for r in rows)
+    t_sub = sum(r.get("target_subsls", 0) for r in rows)
+    s_sub = sum(r.get("selesai_qty", 0) for r in rows)
+    return {
+        "has_data": True,
+        "last_date": last_date,
+        "last_date_label": format_tgl_indo(last_date) if last_date else "-",
+        "target": t_target,
+        "selesai": t_selesai,
+        "belum": t_belum,
+        "pct_selesai": round(t_selesai / t_target * 100, 1) if t_target else 0.0,
+        "match_qty": t_match,
+        "pes_qty": t_pes,
+        "se_qty": t_se,
+        "target_subsls": t_sub,
+        "selesai_subsls": s_sub,
+        "pct_subsls": round(s_sub / t_sub * 100, 1) if t_sub else 0.0,
+    }
+
+
+def build_admin_progress_harian(filter_kab: str = ""):
+    conn = get_db()
+    mitra_rows = [dict(r) for r in conn.execute(
+        "SELECT id, email, nama_petugas, nik, sobat_id, sls_dikerjakan, role, provinsi, kabupaten_kota FROM users WHERE role != 'admin' ORDER BY nama_petugas ASC"
+    ).fetchall()]
+    all_daily = conn.execute(
+        "SELECT user_id, report_date, usaha_json, individu_json, keluarga_json FROM daily_admin ORDER BY report_date ASC"
+    ).fetchall()
+    conn.close()
+
+    kab_list = sorted({(u.get("kabupaten_kota") or "").strip() for u in mitra_rows if (u.get("kabupaten_kota") or "").strip()})
+    if filter_kab:
+        mitra_rows = [u for u in mitra_rows if (u.get("kabupaten_kota") or "").strip().lower() == filter_kab.strip().lower()]
+
+    by_user = {}
+    for r in all_daily:
+        by_user.setdefault(r["user_id"], []).append(dict(r))
+
+    mitra_list = []
+    totals = {
+        "usaha_target": 0, "usaha_selesai": 0,
+        "individu_target": 0, "individu_selesai": 0,
+        "keluarga_target": 0, "keluarga_selesai": 0,
+        "mitra_aktif": 0,
+    }
+
+    for u in mitra_rows:
+        hist = by_user.get(u["id"], [])
+        latest_cat = {k: ([], "") for k in ("usaha", "individu", "keluarga")}
+        days_with_data = 0
+        latest_any_date = ""
+
+        for h in hist:
+            has_any = False
+            for k in ("usaha", "individu", "keluarga"):
+                items = _parse_json_rows(h.get(f"{k}_json"))
+                if items:
+                    latest_cat[k] = (items, h["report_date"])
+                    has_any = True
+            if has_any:
+                days_with_data += 1
+                latest_any_date = h["report_date"]
+
+        p_usaha = _calc_cat_progress(*latest_cat["usaha"])
+        p_individu = _calc_cat_progress(*latest_cat["individu"])
+        p_keluarga = _calc_cat_progress(*latest_cat["keluarga"])
+
+        tot_target = p_usaha["target"] + p_individu["target"] + p_keluarga["target"]
+        tot_selesai = p_usaha["selesai"] + p_individu["selesai"] + p_keluarga["selesai"]
+        pct_total = round(tot_selesai / tot_target * 100, 1) if tot_target else 0.0
+
+        if days_with_data > 0:
+            totals["mitra_aktif"] += 1
+        totals["usaha_target"] += p_usaha["target"]
+        totals["usaha_selesai"] += p_usaha["selesai"]
+        totals["individu_target"] += p_individu["target"]
+        totals["individu_selesai"] += p_individu["selesai"]
+        totals["keluarga_target"] += p_keluarga["target"]
+        totals["keluarga_selesai"] += p_keluarga["selesai"]
+
+        mitra_list.append({
+            "id": u["id"],
+            "nama_petugas": u["nama_petugas"],
+            "email": u["email"],
+            "nik": u.get("nik") or "",
+            "sobat_id": u.get("sobat_id") or "",
+            "kabupaten_kota": u.get("kabupaten_kota") or "-",
+            "sls_count": len(extract_sls_codes(u.get("sls_dikerjakan"))),
+            "days_reported": days_with_data,
+            "latest_date": latest_any_date,
+            "latest_date_label": format_tgl_indo(latest_any_date) if latest_any_date else "Belum ada",
+            "usaha": p_usaha,
+            "individu": p_individu,
+            "keluarga": p_keluarga,
+            "total_target": tot_target,
+            "total_selesai": tot_selesai,
+            "pct_total": pct_total,
+        })
+
+    pct_calc = lambda s, t: round(s / t * 100, 1) if t else 0.0
+    grand_target = totals["usaha_target"] + totals["individu_target"] + totals["keluarga_target"]
+    grand_selesai = totals["usaha_selesai"] + totals["individu_selesai"] + totals["keluarga_selesai"]
+
+    summary = {
+        "total_mitra": len(mitra_list),
+        "mitra_aktif": totals["mitra_aktif"],
+        "usaha_target": totals["usaha_target"],
+        "usaha_selesai": totals["usaha_selesai"],
+        "usaha_pct": pct_calc(totals["usaha_selesai"], totals["usaha_target"]),
+        "individu_target": totals["individu_target"],
+        "individu_selesai": totals["individu_selesai"],
+        "individu_pct": pct_calc(totals["individu_selesai"], totals["individu_target"]),
+        "keluarga_target": totals["keluarga_target"],
+        "keluarga_selesai": totals["keluarga_selesai"],
+        "keluarga_pct": pct_calc(totals["keluarga_selesai"], totals["keluarga_target"]),
+        "overall_pct": pct_calc(grand_selesai, grand_target),
+    }
+
+    return {
+        "mitra_list": mitra_list,
+        "summary": summary,
+        "kab_list": kab_list,
+        "filter_kab": filter_kab,
+    }
+
+
+def build_mitra_daily_trend(user_id: int) -> list[dict]:
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT report_date, usaha_json, individu_json, keluarga_json FROM daily_admin WHERE user_id = ? ORDER BY report_date ASC",
+        (user_id,)
+    ).fetchall()
+    conn.close()
+
+    trend = []
+    for r in rows:
+        d = dict(r)
+        u_prog = _calc_cat_progress(_parse_json_rows(d.get("usaha_json")), d["report_date"])
+        i_prog = _calc_cat_progress(_parse_json_rows(d.get("individu_json")), d["report_date"])
+        k_prog = _calc_cat_progress(_parse_json_rows(d.get("keluarga_json")), d["report_date"])
+        if not (u_prog["has_data"] or i_prog["has_data"] or k_prog["has_data"]):
+            continue
+        t_tot = u_prog["target"] + i_prog["target"] + k_prog["target"]
+        s_tot = u_prog["selesai"] + i_prog["selesai"] + k_prog["selesai"]
+        trend.append({
+            "report_date": d["report_date"],
+            "tanggal_indo": format_tgl_indo(d["report_date"]),
+            "usaha": u_prog,
+            "individu": i_prog,
+            "keluarga": k_prog,
+            "total_target": t_tot,
+            "total_selesai": s_tot,
+            "pct_total": round(s_tot / t_tot * 100, 1) if t_tot else 0.0,
+        })
+    return trend
 
 
 # ==========================================
@@ -915,6 +1261,12 @@ async def admin_panel(
     tab: str = "users",
     filter_user_id: Optional[int] = None,
     db_table: str = "users",
+    filter_kab: str = "",
+    monitor_view: str = "semua",
+    detail_user_id: Optional[int] = None,
+    filter_date: Optional[str] = None,
+    mode: str = "detail",
+    jenis: str = "semua",
     session_token: Optional[str] = Cookie(default=None)
 ):
     user = get_current_user(session_token)
@@ -972,6 +1324,37 @@ async def admin_panel(
 
     conn.close()
 
+    monitoring_data = build_admin_monitoring(filter_kab=filter_kab, monitor_view=monitor_view) if tab == "monitoring" else None
+
+    progress_harian_data = None
+    mitra_detail = None
+    if tab == "progress_harian":
+        if detail_user_id:
+            conn_d = get_db()
+            mu = conn_d.execute("SELECT * FROM users WHERE id = ?", (detail_user_id,)).fetchone()
+            conn_d.close()
+            if mu:
+                mu_dict = dict(mu)
+                clean_mode = "rekap" if mode == "rekap" else "detail"
+                clean_jenis = jenis if jenis in ("semua", "usaha", "individu", "keluarga") else "semua"
+                clean_fdate = filter_date.strip() if filter_date and filter_date.strip() else None
+                c_sections, c_dates = build_clerical_progress(mu_dict["id"], filter_date=clean_fdate, mode=clean_mode)
+                trend_rows = build_mitra_daily_trend(mu_dict["id"])
+                latest_summary = trend_rows[-1] if trend_rows else None
+                mitra_detail = {
+                    "user": mu_dict,
+                    "sls_count": len(extract_sls_codes(mu_dict.get("sls_dikerjakan"))),
+                    "trend": trend_rows,
+                    "latest": latest_summary,
+                    "sections": c_sections,
+                    "dates": c_dates,
+                    "filter_date": clean_fdate or "",
+                    "view_mode": clean_mode,
+                    "jenis_filter": clean_jenis,
+                }
+        if not mitra_detail:
+            progress_harian_data = build_admin_progress_harian(filter_kab=filter_kab)
+
     for dr in daily_rows:
         for cat in ("usaha", "individu", "keluarga"):
             has_cat = bool(dr.get(f"{cat}_json"))
@@ -987,6 +1370,9 @@ async def admin_panel(
         "all_users": user_summaries,
         "daily_rows": daily_rows,
         "filter_user_id": filter_user_id,
+        "monitoring": monitoring_data,
+        "progress_harian": progress_harian_data,
+        "mitra_detail": mitra_detail,
         "db_tables": db_tables,
         "db_selected_table": db_selected_table,
         "db_columns": db_columns,
@@ -995,6 +1381,115 @@ async def admin_panel(
         "gas_url": get_setting("gas_url"),
         "drive_folder_url": get_setting("drive_folder_url")
     })
+
+
+@app.get("/admin/progress-harian/export-excel")
+async def admin_export_progress_harian_excel(
+    filter_kab: str = "",
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    data = build_admin_progress_harian(filter_kab=filter_kab)
+    rows_out = []
+    for idx, m in enumerate(data["mitra_list"], start=1):
+        rows_out.append({
+            "No": idx,
+            "Nama Mitra": m["nama_petugas"],
+            "Email": m["email"],
+            "Kabupaten/Kota": m["kabupaten_kota"],
+            "Jumlah SLS": m["sls_count"],
+            "Update Terakhir": m["latest_date_label"],
+            "Target Usaha": m["usaha"]["target"],
+            "Selesai Usaha": m["usaha"]["selesai"],
+            "% Selesai Usaha": f"{m['usaha']['pct_selesai']}%",
+            "SubSLS Usaha": f"{m['usaha']['selesai_subsls']}/{m['usaha']['target_subsls']} ({m['usaha']['pct_subsls']}%)",
+            "Target Individu": m["individu"]["target"],
+            "Selesai Individu": m["individu"]["selesai"],
+            "% Selesai Individu": f"{m['individu']['pct_selesai']}%",
+            "SubSLS Individu": f"{m['individu']['selesai_subsls']}/{m['individu']['target_subsls']} ({m['individu']['pct_subsls']}%)",
+            "Target Keluarga": m["keluarga"]["target"],
+            "Selesai Keluarga": m["keluarga"]["selesai"],
+            "% Selesai Keluarga": f"{m['keluarga']['pct_selesai']}%",
+            "SubSLS Keluarga": f"{m['keluarga']['selesai_subsls']}/{m['keluarga']['target_subsls']} ({m['keluarga']['pct_subsls']}%)",
+            "% Selesai Total": f"{m['pct_total']}%",
+        })
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        pd.DataFrame(rows_out).to_excel(writer, index=False, sheet_name="Progress_Mitra")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="Monitoring_Progress_Harian_Mitra_{stamp}.xlsx"'},
+    )
+
+
+@app.get("/admin/monitoring/export-excel")
+async def admin_export_monitoring_excel(
+    filter_kab: str = "",
+    monitor_view: str = "semua",
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    m = build_admin_monitoring(filter_kab=filter_kab, monitor_view=monitor_view)
+    view = m["monitor_view"]
+
+    mat_rows = []
+    rekap_rows = []
+    for idx, row in enumerate(m["matrix"], start=1):
+        rec = {
+            "No": idx,
+            "Nama Petugas": row["nama_petugas"],
+            "Email": row["email"],
+            "Kabupaten/Kota": row["kabupaten_kota"],
+            "Jumlah SLS": row["sls_count"],
+            "% Presensi": f"{row['pct_presensi']}%",
+            "% Foto": f"{row['pct_foto']}%",
+            "% File Matching": f"{row['pct_file']}%",
+        }
+        for cell, d in zip(row["cells"], m["dates"]):
+            if view == "presensi":
+                val = cell["presensi_status"] if cell["has_presensi"] else "-"
+            elif view == "foto":
+                val = "Sudah" if cell["has_foto"] else "-"
+            elif view == "file":
+                val = f"{cell['file_count']}/3" if cell["file_count"] > 0 else "-"
+            else:
+                val = f"{cell['score']}/5" if cell["score"] > 0 else "-"
+            rec[d["label"]] = val
+        mat_rows.append(rec)
+
+        rekap_rows.append({
+            "No": idx,
+            "Nama Petugas": row["nama_petugas"],
+            "Email": row["email"],
+            "Kabupaten/Kota": row["kabupaten_kota"],
+            "Jumlah SLS": row["sls_count"],
+            "Hari Lengkap (5/5)": f"{row['cnt_lengkap']}/{m['summary']['total_days']}",
+            "Presensi Terisi": f"{row['cnt_presensi']}/{m['summary']['total_days']} ({row['pct_presensi']}%)",
+            "Foto Terisi": f"{row['cnt_foto']}/{m['summary']['total_days']} ({row['pct_foto']}%)",
+            "File Matching Terisi": f"{row['cnt_file']}/{m['summary']['total_days'] * 3} ({row['pct_file']}%)",
+        })
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        pd.DataFrame(mat_rows).to_excel(writer, index=False, sheet_name="Matriks_Monitoring")
+        pd.DataFrame(rekap_rows).to_excel(writer, index=False, sheet_name="Rekap_Per_Petugas")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="Monitoring_Administrasi_Petugas_{stamp}.xlsx"'},
+    )
 
 
 @app.post("/admin/db/query")
