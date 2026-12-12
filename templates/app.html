@@ -612,29 +612,29 @@
             </div>
             <div class="col-md-6">
               <label class="form-label small fw-semibold">Provinsi</label>
-              <input type="text" name="provinsi" class="form-control" value="{{ user.provinsi }}" required>
+              <input type="text" name="provinsi" class="form-control" value="{{ user.provinsi }}" readonly>
             </div>
             <div class="col-md-6">
               <label class="form-label small fw-semibold">Kabupaten / Kota</label>
-              <input type="text" name="kabupaten_kota" class="form-control" value="{{ user.kabupaten_kota }}" required>
+              <input type="text" name="kabupaten_kota" class="form-control" value="{{ user.kabupaten_kota }}" readonly>
             </div>
             <div class="col-md-6">
               <label class="form-label small fw-semibold">Waktu Pelaksanaan (Header Surat)</label>
-              <input type="text" name="waktu_pelaksanaan" class="form-control" value="{{ user.waktu_pelaksanaan }}" required>
+              <input type="text" name="waktu_pelaksanaan" class="form-control" value="{{ user.waktu_pelaksanaan }}" readonly>
             </div>
             <div class="col-md-6">
               <label class="form-label small fw-semibold">Tembusan</label>
-              <input type="text" name="tembusan" class="form-control" value="{{ user.tembusan or '' }}">
+              <input type="text" name="tembusan" class="form-control" value="{{ user.tembusan or '' }}" readonly>
             </div>
 
             <hr class="my-2">
             <div class="col-12">
               <label class="form-label small fw-semibold">Link Folder Google Drive Utama (Public)</label>
-              <input type="url" name="drive_folder_url" class="form-control" value="{{ drive_folder_url }}" placeholder="https://drive.google.com/drive/folders/...">
+              <input type="url" name="drive_folder_url" class="form-control" value="{{ drive_folder_url }}" placeholder="https://drive.google.com/drive/folders/..." readonly>
             </div>
             <div class="col-12">
               <label class="form-label small fw-semibold">URL Web App Google Apps Script (Auto-Upload)</label>
-              <input type="url" name="gas_url" class="form-control" value="{{ gas_url }}" placeholder="https://script.google.com/macros/s/.../exec">
+              <input type="url" name="gas_url" class="form-control" value="{{ gas_url }}" placeholder="https://script.google.com/macros/s/.../exec" readonly>
             </div>
           </div>
           <button type="submit" class="btn btn-success mt-3 fw-semibold">Simpan Perubahan Profil</button>
