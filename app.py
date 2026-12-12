@@ -141,6 +141,38 @@ def init_db():
             inferred = "excel" if '"source_format": "operator"' in (raw_json or "") else "pdf"
             c.execute(f"UPDATE daily_admin SET {cat}_source = ? WHERE id = ?", (inferred, rid))
 
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS admin_activities (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            admin_id INTEGER NOT NULL,
+            admin_name TEXT NOT NULL,
+            admin_email TEXT NOT NULL,
+            activity_date TEXT NOT NULL,
+            activity_time TEXT NOT NULL,
+            kategori TEXT NOT NULL,
+            target_mitra TEXT DEFAULT '',
+            uraian TEXT NOT NULL,
+            tindak_lanjut TEXT DEFAULT '',
+            foto_local_path TEXT,
+            foto_drive_url TEXT,
+            created_at TEXT NOT NULL
+        )
+    """)
+
+    c.execute("""
+        CREATE TABLE IF NOT EXISTS activity_logs (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            actor_id INTEGER,
+            actor_name TEXT,
+            actor_email TEXT,
+            actor_role TEXT,
+            action TEXT NOT NULL,
+            target TEXT DEFAULT '',
+            detail TEXT DEFAULT '',
+            created_at TEXT NOT NULL
+        )
+    """)
+
     # Seed akun default (Admin & User biasa) jika tabel users kosong
     if c.execute("SELECT COUNT(*) FROM users").fetchone()[0] == 0:
         c.executemany("""
@@ -164,6 +196,30 @@ def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
     conn.row_factory = sqlite3.Row
     return conn
+
+
+def log_admin_activity(actor: Optional[dict], action: str, target: str = "", detail: str = ""):
+    if not actor:
+        return
+    try:
+        conn = get_db()
+        conn.execute("""
+            INSERT INTO activity_logs (actor_id, actor_name, actor_email, actor_role, action, target, detail, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            actor.get("id"),
+            actor.get("nama_petugas") or "",
+            actor.get("email") or "",
+            actor.get("role") or "",
+            action,
+            str(target or "")[:200],
+            str(detail or "")[:500],
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        ))
+        conn.commit()
+        conn.close()
+    except Exception as e:
+        print("Audit log error:", e)
 
 
 def get_setting(key: str) -> str:
@@ -623,6 +679,8 @@ async def login(request: Request, email: str = Form(...), password: str = Form(.
             "email": email.strip()
         })
     target_url = "/admin" if user["role"] == "admin" else "/dashboard"
+    if user["role"] == "admin":
+        log_admin_activity(user, "LOGIN", target=user["email"], detail="Admin masuk ke sistem")
     resp = RedirectResponse(url=target_url, status_code=302)
     resp.set_cookie(
         key="session_token",
@@ -636,7 +694,10 @@ async def login(request: Request, email: str = Form(...), password: str = Form(.
 
 
 @app.get("/logout")
-async def logout():
+async def logout(session_token: Optional[str] = Cookie(default=None)):
+    user = get_current_user(session_token)
+    if user and user["role"] == "admin":
+        log_admin_activity(user, "LOGOUT", target=user["email"], detail="Admin keluar dari sistem")
     resp = RedirectResponse(url="/login", status_code=302)
     resp.delete_cookie("session_token")
     resp.delete_cookie("user_email")
@@ -1275,6 +1336,9 @@ async def admin_panel(
     filter_date: Optional[str] = None,
     mode: str = "detail",
     jenis: str = "semua",
+    subtab: str = "kegiatan",
+    filter_admin_id: Optional[int] = None,
+    filter_action: str = "",
     session_token: Optional[str] = Cookie(default=None)
 ):
     user = get_current_user(session_token)
@@ -1372,6 +1436,63 @@ async def admin_panel(
                 and is_matching_rows_incomplete(_parse_json_rows(dr.get(f"{cat}_json")))
             )
 
+    aktivitas_data = None
+    if tab == "aktivitas":
+        conn_a = get_db()
+        admin_list = [dict(r) for r in conn_a.execute(
+            "SELECT id, nama_petugas, email FROM users WHERE role = 'admin' ORDER BY nama_petugas ASC"
+        ).fetchall()]
+        mitra_options = [dict(r) for r in conn_a.execute(
+            "SELECT id, nama_petugas, kabupaten_kota FROM users WHERE role != 'admin' ORDER BY nama_petugas ASC"
+        ).fetchall()]
+
+        act_where = []
+        act_params = []
+        if filter_admin_id:
+            act_where.append("admin_id = ?")
+            act_params.append(filter_admin_id)
+        if filter_date and filter_date.strip():
+            act_where.append("activity_date = ?")
+            act_params.append(filter_date.strip())
+        act_sql = "SELECT * FROM admin_activities" + (" WHERE " + " AND ".join(act_where) if act_where else "") + " ORDER BY activity_date DESC, activity_time DESC, id DESC LIMIT 200"
+        admin_activities = [dict(r) for r in conn_a.execute(act_sql, act_params).fetchall()]
+
+        log_where = []
+        log_params = []
+        if filter_admin_id:
+            log_where.append("actor_id = ?")
+            log_params.append(filter_admin_id)
+        if filter_action and filter_action.strip():
+            log_where.append("action = ?")
+            log_params.append(filter_action.strip())
+        if filter_date and filter_date.strip():
+            log_where.append("substr(created_at, 1, 10) = ?")
+            log_params.append(filter_date.strip())
+        log_sql = "SELECT * FROM activity_logs" + (" WHERE " + " AND ".join(log_where) if log_where else "") + " ORDER BY id DESC LIMIT 300"
+        audit_logs = [dict(r) for r in conn_a.execute(log_sql, log_params).fetchall()]
+
+        action_types = [r[0] for r in conn_a.execute("SELECT DISTINCT action FROM activity_logs ORDER BY action ASC").fetchall()]
+        today_iso_a = date.today().isoformat()
+        today_act_cnt = conn_a.execute("SELECT COUNT(*) FROM admin_activities WHERE activity_date = ?", (today_iso_a,)).fetchone()[0]
+        today_log_cnt = conn_a.execute("SELECT COUNT(*) FROM activity_logs WHERE substr(created_at, 1, 10) = ?", (today_iso_a,)).fetchone()[0]
+        conn_a.close()
+
+        aktivitas_data = {
+            "subtab": "audit" if subtab == "audit" else "kegiatan",
+            "admin_list": admin_list,
+            "mitra_options": mitra_options,
+            "activities": admin_activities,
+            "audit_logs": audit_logs,
+            "action_types": action_types,
+            "filter_admin_id": filter_admin_id,
+            "filter_action": filter_action or "",
+            "filter_date": (filter_date or "").strip(),
+            "today_iso": today_iso_a,
+            "today_label": format_tgl_indo(today_iso_a),
+            "today_act_cnt": today_act_cnt,
+            "today_log_cnt": today_log_cnt,
+        }
+
     return templates.TemplateResponse(request, "admin.html", {
         "user": user,
         "active_tab": tab,
@@ -1381,6 +1502,7 @@ async def admin_panel(
         "monitoring": monitoring_data,
         "progress_harian": progress_harian_data,
         "mitra_detail": mitra_detail,
+        "aktivitas": aktivitas_data,
         "db_tables": db_tables,
         "db_selected_table": db_selected_table,
         "db_columns": db_columns,
@@ -1430,6 +1552,7 @@ async def admin_export_progress_harian_excel(
         pd.DataFrame(rows_out).to_excel(writer, index=False, sheet_name="Progress_Mitra")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_admin_activity(admin, "DB_BACKUP_DOWNLOAD", target=f"laporan_pes_backup_{stamp}.db", detail="Admin mengunduh backup database SQLite")
     return Response(
         content=buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1493,6 +1616,7 @@ async def admin_export_monitoring_excel(
         pd.DataFrame(rekap_rows).to_excel(writer, index=False, sheet_name="Rekap_Per_Petugas")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_admin_activity(admin, "DB_BACKUP_DOWNLOAD", target=f"laporan_pes_backup_{stamp}.db", detail="Admin mengunduh backup database SQLite")
     return Response(
         content=buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1529,6 +1653,7 @@ async def admin_db_query(
                         vals[v_idx] = "******** (tersembunyi)"
                 out_rows.append(vals)
             conn.close()
+            log_admin_activity(admin, "DB_SQL_QUERY", target="SELECT", detail=query[:250])
             return JSONResponse({
                 "status": "success",
                 "columns": cols,
@@ -1540,6 +1665,7 @@ async def admin_db_query(
             conn.commit()
             affected = cur.rowcount
             conn.close()
+            log_admin_activity(admin, "DB_SQL_QUERY", target=f"WRITE ({affected} rows)", detail=query[:250])
             return JSONResponse({
                 "status": "success",
                 "columns": [],
@@ -1579,6 +1705,7 @@ async def admin_db_download(session_token: Optional[str] = Cookie(default=None))
                 pass
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    log_admin_activity(admin, "DB_BACKUP_DOWNLOAD", target=f"laporan_pes_backup_{stamp}.db", detail="Admin mengunduh backup database SQLite")
     return Response(
         content=db_bytes,
         media_type="application/x-sqlite3",
@@ -1641,6 +1768,12 @@ async def admin_save_user(
         conn.close()
         return RedirectResponse(url="/admin?tab=users&msg=duplicate_email", status_code=302)
     conn.close()
+    log_admin_activity(
+        admin,
+        "USER_SAVE",
+        target=email.strip().lower(),
+        detail=f"{'Edit' if (user_id and user_id.strip()) else 'Tambah'} user {nama_petugas.strip()} (role={role})"
+    )
     return RedirectResponse(url="/admin?tab=users&msg=saved", status_code=302)
 
 
@@ -1653,10 +1786,17 @@ async def admin_delete_user(target_id: int, session_token: Optional[str] = Cooki
         return RedirectResponse(url="/admin?tab=users&msg=self_error", status_code=302)
 
     conn = get_db()
+    target_u = conn.execute("SELECT email, nama_petugas FROM users WHERE id = ?", (target_id,)).fetchone()
     conn.execute("DELETE FROM daily_admin WHERE user_id = ?", (target_id,))
     conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
     conn.commit()
     conn.close()
+    log_admin_activity(
+        admin,
+        "USER_DELETE",
+        target=target_u["email"] if target_u else f"id={target_id}",
+        detail=f"Menghapus user {target_u['nama_petugas'] if target_u else target_id} beserta data hariannya"
+    )
     return RedirectResponse(url="/admin?tab=users&msg=deleted", status_code=302)
 
 
@@ -1851,6 +1991,12 @@ async def admin_import_users_excel(
 
     conn.commit()
     conn.close()
+    log_admin_activity(
+        admin,
+        "USER_IMPORT_EXCEL",
+        target=excel_file.filename or "excel",
+        detail=f"Import user: {added} ditambah, {updated} diperbarui, {skipped} dilewati"
+    )
     redirect_url = f"/admin?tab=users&msg=imported&added={added}&updated={updated}&skipped={skipped}"
     if wants_json:
         return JSONResponse({
@@ -1916,6 +2062,12 @@ async def admin_save_daily(
         ))
     conn.commit()
     conn.close()
+    log_admin_activity(
+        admin,
+        "DAILY_ADMIN_SAVE",
+        target=f"user_id={target_user_id} ({report_date})",
+        detail=f"Edit/tambah data harian tanggal {report_date} (presensi={presensi_status or '-'})"
+    )
     return RedirectResponse(url="/admin?tab=database&msg=saved", status_code=302)
 
 
@@ -1925,9 +2077,16 @@ async def admin_delete_daily(daily_id: int, session_token: Optional[str] = Cooki
     if not admin or admin["role"] != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
     conn = get_db()
+    rec = conn.execute("SELECT user_id, report_date FROM daily_admin WHERE id = ?", (daily_id,)).fetchone()
     conn.execute("DELETE FROM daily_admin WHERE id = ?", (daily_id,))
     conn.commit()
     conn.close()
+    log_admin_activity(
+        admin,
+        "DAILY_ADMIN_DELETE",
+        target=f"daily_id={daily_id}",
+        detail=f"Hapus data harian user_id={rec['user_id'] if rec else '?'} tanggal {rec['report_date'] if rec else '?'}"
+    )
     return RedirectResponse(url="/admin?tab=database&msg=deleted", status_code=302)
 
 
@@ -1945,7 +2104,229 @@ async def admin_save_settings(
     conn.execute("UPDATE app_settings SET value=? WHERE key='drive_folder_url'", (drive_folder_url.strip(),))
     conn.commit()
     conn.close()
+    log_admin_activity(admin, "SETTINGS_SAVE", target="Google Drive", detail="Memperbarui URL Folder Drive & Google Apps Script")
     return RedirectResponse(url="/admin?tab=settings&msg=saved", status_code=302)
+
+
+@app.post("/admin/change-password")
+async def admin_change_password(
+    old_password: str = Form(...),
+    new_password: str = Form(...),
+    confirm_password: str = Form(...),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    if not verify_password(old_password, admin["password_hash"]):
+        return JSONResponse({"status": "error", "message": "Password lama tidak sesuai."}, status_code=400)
+    if not new_password.strip():
+        return JSONResponse({"status": "error", "message": "Password baru tidak boleh kosong."}, status_code=400)
+    if new_password.strip() != confirm_password.strip():
+        return JSONResponse({"status": "error", "message": "Konfirmasi password baru tidak cocok."}, status_code=400)
+
+    conn = get_db()
+    conn.execute("UPDATE users SET password_hash = ? WHERE id = ?", (hash_password(new_password), admin["id"]))
+    conn.commit()
+    conn.close()
+
+    log_admin_activity(admin, "PASSWORD_CHANGE", target=admin["email"], detail="Admin mengganti password akunnya sendiri")
+    return JSONResponse({"status": "success", "message": "Password admin berhasil diperbarui!"})
+
+
+@app.post("/admin/activities/save")
+async def admin_save_activity(
+    kategori: str = Form(...),
+    target_mitra: str = Form(""),
+    uraian: str = Form(...),
+    tindak_lanjut: str = Form(""),
+    photo: Optional[UploadFile] = File(None),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    uraian_clean = uraian.strip()
+    if not uraian_clean:
+        return RedirectResponse(url="/admin?tab=aktivitas&subtab=kegiatan", status_code=302)
+
+    now_dt = datetime.now()
+    act_date = now_dt.strftime("%Y-%m-%d")
+    act_time = now_dt.strftime("%H:%M:%S")
+    created_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+
+    foto_local = None
+    foto_drive = None
+    if photo and photo.filename:
+        raw_path = os.path.join(UPLOAD_DIR, f"raw_adm_{admin['id']}_{act_date}_{now_dt.strftime('%H%M%S')}_{photo.filename}")
+        comp_filename = f"Pengawasan_{act_date}_{now_dt.strftime('%H%M%S')}_{admin['nama_petugas'].replace(' ', '_')}.jpg"
+        comp_path = os.path.join(UPLOAD_DIR, comp_filename)
+        with open(raw_path, "wb") as buf:
+            shutil.copyfileobj(photo.file, buf)
+        try:
+            compress_image(raw_path, comp_path, max_width=1200, quality=75)
+            foto_local = comp_path
+            foto_drive = push_file_to_drive(comp_path, comp_filename, "image/jpeg", "Pengawasan_Admin") or None
+        finally:
+            if os.path.exists(raw_path):
+                os.remove(raw_path)
+
+    conn = get_db()
+    conn.execute("""
+        INSERT INTO admin_activities (
+            admin_id, admin_name, admin_email, activity_date, activity_time,
+            kategori, target_mitra, uraian, tindak_lanjut, foto_local_path, foto_drive_url, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    """, (
+        admin["id"], admin["nama_petugas"], admin["email"], act_date, act_time,
+        kategori.strip(), target_mitra.strip(), uraian_clean, tindak_lanjut.strip(),
+        foto_local, foto_drive, created_at
+    ))
+    conn.commit()
+    conn.close()
+
+    log_admin_activity(
+        admin,
+        "ACTIVITY_ADD",
+        target=f"{kategori.strip()} ({target_mitra.strip() or 'Umum'})",
+        detail=uraian_clean[:200]
+    )
+    return RedirectResponse(url="/admin?tab=aktivitas&subtab=kegiatan&msg=saved", status_code=302)
+
+
+@app.post("/admin/activities/delete/{act_id}")
+async def admin_delete_activity(act_id: int, session_token: Optional[str] = Cookie(default=None)):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    conn = get_db()
+    row = conn.execute("SELECT kategori, uraian, foto_local_path FROM admin_activities WHERE id = ?", (act_id,)).fetchone()
+    if row and row["foto_local_path"] and os.path.exists(row["foto_local_path"]):
+        try:
+            os.remove(row["foto_local_path"])
+        except OSError:
+            pass
+    conn.execute("DELETE FROM admin_activities WHERE id = ?", (act_id,))
+    conn.commit()
+    conn.close()
+
+    log_admin_activity(
+        admin,
+        "ACTIVITY_DELETE",
+        target=f"activity_id={act_id}",
+        detail=f"Menghapus log kegiatan: {row['kategori'] if row else act_id}"
+    )
+    return RedirectResponse(url="/admin?tab=aktivitas&subtab=kegiatan&msg=deleted", status_code=302)
+
+
+@app.get("/admin/activities/export-excel")
+async def admin_export_activities_excel(
+    filter_admin_id: Optional[int] = None,
+    filter_date: Optional[str] = None,
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    where = []
+    params = []
+    if filter_admin_id:
+        where.append("admin_id = ?")
+        params.append(filter_admin_id)
+    if filter_date and filter_date.strip():
+        where.append("activity_date = ?")
+        params.append(filter_date.strip())
+
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM admin_activities" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY activity_date DESC, activity_time DESC",
+        params
+    ).fetchall()
+    conn.close()
+
+    out = [
+        {
+            "No": idx,
+            "Tanggal": r["activity_date"],
+            "Jam": r["activity_time"],
+            "Admin": r["admin_name"],
+            "Email Admin": r["admin_email"],
+            "Kategori": r["kategori"],
+            "Mitra / Wilayah Terkait": r["target_mitra"] or "Umum / Semua Mitra",
+            "Uraian Kegiatan": r["uraian"],
+            "Hasil / Tindak Lanjut": r["tindak_lanjut"] or "-",
+            "Link Foto Drive": r["foto_drive_url"] or "-",
+        }
+        for idx, r in enumerate(rows, start=1)
+    ]
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        pd.DataFrame(out).to_excel(writer, index=False, sheet_name="Kegiatan_Pengawasan")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="Kegiatan_Pengawasan_Admin_{stamp}.xlsx"'},
+    )
+
+
+@app.get("/admin/audit-logs/export-excel")
+async def admin_export_audit_logs_excel(
+    filter_admin_id: Optional[int] = None,
+    filter_action: str = "",
+    filter_date: Optional[str] = None,
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    where = []
+    params = []
+    if filter_admin_id:
+        where.append("actor_id = ?")
+        params.append(filter_admin_id)
+    if filter_action and filter_action.strip():
+        where.append("action = ?")
+        params.append(filter_action.strip())
+    if filter_date and filter_date.strip():
+        where.append("substr(created_at, 1, 10) = ?")
+        params.append(filter_date.strip())
+
+    conn = get_db()
+    rows = conn.execute(
+        "SELECT * FROM activity_logs" + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY id DESC LIMIT 1000",
+        params
+    ).fetchall()
+    conn.close()
+
+    out = [
+        {
+            "No": idx,
+            "Waktu": r["created_at"],
+            "Admin": r["actor_name"],
+            "Email": r["actor_email"],
+            "Aksi": r["action"],
+            "Target": r["target"],
+            "Detail": r["detail"],
+        }
+        for idx, r in enumerate(rows, start=1)
+    ]
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        pd.DataFrame(out).to_excel(writer, index=False, sheet_name="Audit_Log_Admin")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="Audit_Log_Admin_{stamp}.xlsx"'},
+    )
 
 
 # ==========================================

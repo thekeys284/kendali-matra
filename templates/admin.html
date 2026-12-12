@@ -98,6 +98,9 @@
         <a class="nav-link {% if active_tab == 'progress_harian' %}active{% endif %}" href="/admin?tab=progress_harian">
           <i class="bi bi-graph-up-arrow me-2"></i> Monitoring Progress Harian
         </a>
+        <a class="nav-link {% if active_tab == 'aktivitas' %}active{% endif %}" href="/admin?tab=aktivitas">
+          <i class="bi bi-journal-check me-2"></i> Aktivitas & Pengawasan
+        </a>
         <a class="nav-link {% if active_tab == 'users' %}active{% endif %}" href="/admin?tab=users">
           <i class="bi bi-people me-2"></i> Daftar Email & Petugas
         </a>
@@ -116,7 +119,10 @@
         </a>
       </nav>
     </div>
-    <div>
+    <div class="d-grid gap-2">
+      <button type="button" class="btn btn-outline-warning btn-sm w-100" data-bs-toggle="modal" data-bs-target="#adminPasswordModal">
+        <i class="bi bi-key me-1"></i> Ganti Password
+      </button>
       <a href="/logout" class="btn btn-outline-light btn-sm w-100"><i class="bi bi-box-arrow-left me-1"></i> Keluar</a>
     </div>
   </div>
@@ -762,6 +768,248 @@
     </div>
 
     <!-- ============================================================ -->
+    <!-- TAB 0C: AKTIVITAS & PENGAWASAN ADMIN (LOGBOOK + AUDIT LOG)   -->
+    <!-- ============================================================ -->
+    {% elif active_tab == 'aktivitas' and aktivitas %}
+    <div class="d-flex flex-wrap justify-content-between align-items-center mb-3 gap-2">
+      <div>
+        <h4 class="fw-bold mb-0">Aktivitas & Pengawasan Admin</h4>
+        <span class="text-muted small">Catat logbook kegiatan pengawasan harian admin dan pantau jejak audit otomatis seluruh aksi admin di sistem.</span>
+      </div>
+      {% if aktivitas.subtab == 'kegiatan' %}
+      <a href="/admin/activities/export-excel?{% if aktivitas.filter_admin_id %}filter_admin_id={{ aktivitas.filter_admin_id }}&{% endif %}{% if aktivitas.filter_date %}filter_date={{ aktivitas.filter_date }}{% endif %}"
+         class="btn btn-success btn-sm fw-semibold">
+        <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Kegiatan
+      </a>
+      {% else %}
+      <a href="/admin/audit-logs/export-excel?{% if aktivitas.filter_admin_id %}filter_admin_id={{ aktivitas.filter_admin_id }}&{% endif %}{% if aktivitas.filter_action %}filter_action={{ aktivitas.filter_action }}&{% endif %}{% if aktivitas.filter_date %}filter_date={{ aktivitas.filter_date }}{% endif %}"
+         class="btn btn-success btn-sm fw-semibold">
+        <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Audit Log
+      </a>
+      {% endif %}
+    </div>
+
+    <!-- SUB-TABS -->
+    <ul class="nav nav-pills mb-3 gap-2">
+      <li class="nav-item">
+        <a class="nav-link py-1 px-3 small fw-semibold {% if aktivitas.subtab == 'kegiatan' %}active bg-success{% else %}bg-white text-dark border{% endif %}"
+           href="/admin?tab=aktivitas&subtab=kegiatan">
+          <i class="bi bi-pencil-square me-1"></i> Kegiatan Pengawasan Harian
+          <span class="badge {% if aktivitas.subtab == 'kegiatan' %}bg-light text-success{% else %}bg-success-subtle text-success{% endif %} ms-1">Hari ini: {{ aktivitas.today_act_cnt }}</span>
+        </a>
+      </li>
+      <li class="nav-item">
+        <a class="nav-link py-1 px-3 small fw-semibold {% if aktivitas.subtab == 'audit' %}active bg-dark{% else %}bg-white text-dark border{% endif %}"
+           href="/admin?tab=aktivitas&subtab=audit">
+          <i class="bi bi-shield-check me-1"></i> Audit Log Sistem (Otomatis)
+          <span class="badge {% if aktivitas.subtab == 'audit' %}bg-light text-dark{% else %}bg-secondary-subtle text-dark{% endif %} ms-1">Hari ini: {{ aktivitas.today_log_cnt }}</span>
+        </a>
+      </li>
+    </ul>
+
+    {% if aktivitas.subtab == 'kegiatan' %}
+    <!-- FORM INPUT KEGIATAN PENGAWASAN HARIAN ADMIN -->
+    <div class="card shadow-sm border-0 mb-4">
+      <div class="card-header bg-white py-2 d-flex justify-content-between align-items-center">
+        <span class="fw-bold small text-success"><i class="bi bi-plus-circle me-1"></i> Catat Kegiatan Pengawasan Hari Ini</span>
+        <span class="badge bg-success-subtle text-success border" id="adminLiveClock">{{ aktivitas.today_label }}</span>
+      </div>
+      <div class="card-body">
+        <form method="POST" action="/admin/activities/save" enctype="multipart/form-data" class="row g-3 small">
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Kategori Pengawasan</label>
+            <select name="kategori" class="form-select form-select-sm" required>
+              <option value="Supervisi Mitra">Supervisi Mitra</option>
+              <option value="Tindak Lanjut Kendala">Tindak Lanjut Kendala</option>
+              <option value="Verifikasi Progres">Verifikasi Progres</option>
+              <option value="Koordinasi">Koordinasi</option>
+              <option value="Lainnya">Lainnya</option>
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Mitra / Wilayah Terkait <span class="text-muted fw-normal">(Opsional)</span></label>
+            <select name="target_mitra" class="form-select form-select-sm">
+              <option value="">-- Umum / Semua Mitra --</option>
+              {% for mo in aktivitas.mitra_options %}
+              <option value="{{ mo.nama_petugas }} ({{ mo.kabupaten_kota }})">{{ mo.nama_petugas }} ({{ mo.kabupaten_kota }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label fw-semibold mb-1">Foto Bukti <span class="text-muted fw-normal">(Opsional)</span></label>
+            <input type="file" name="photo" class="form-control form-control-sm" accept="image/*">
+          </div>
+          <div class="col-md-6">
+            <label class="form-label fw-semibold mb-1">Uraian Kegiatan Pengawasan</label>
+            <textarea name="uraian" class="form-control form-control-sm" rows="2" placeholder="Contoh: Melakukan pengecekan progres clerical Usaha & Individu serta briefing kendala matching..." required></textarea>
+          </div>
+          <div class="col-md-6">
+            <label class="form-label fw-semibold mb-1">Hasil / Tindak Lanjut <span class="text-muted fw-normal">(Opsional)</span></label>
+            <textarea name="tindak_lanjut" class="form-control form-control-sm" rows="2" placeholder="Contoh: Mitra sudah diarahkan untuk menyelesaikan SubSLS yang tertunda..."></textarea>
+          </div>
+          <div class="col-12 d-flex justify-content-between align-items-center">
+            <span class="text-muted" style="font-size: 11px;"><i class="bi bi-clock me-1"></i>Tanggal &amp; jam tercatat otomatis sesuai waktu server saat ini.</span>
+            <button type="submit" class="btn btn-success btn-sm fw-semibold px-3">
+              <i class="bi bi-save me-1"></i> Simpan Kegiatan Pengawasan
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <!-- FILTER & TABEL RIWAYAT KEGIATAN PENGAWASAN -->
+    <div class="card shadow-sm border-0">
+      <div class="card-header bg-white py-2">
+        <form method="GET" action="/admin" class="row g-2 align-items-center">
+          <input type="hidden" name="tab" value="aktivitas">
+          <input type="hidden" name="subtab" value="kegiatan">
+          <div class="col-md-4">
+            <span class="fw-bold small"><i class="bi bi-list-check me-1 text-success"></i> Riwayat Kegiatan Pengawasan</span>
+          </div>
+          <div class="col-md-4">
+            <select name="filter_admin_id" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Admin --</option>
+              {% for adm in aktivitas.admin_list %}
+              <option value="{{ adm.id }}" {% if aktivitas.filter_admin_id == adm.id %}selected{% endif %}>{{ adm.nama_petugas }} ({{ adm.email }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <input type="date" name="filter_date" class="form-control form-control-sm" value="{{ aktivitas.filter_date }}" onchange="this.form.submit()">
+          </div>
+        </form>
+      </div>
+      <div class="table-responsive">
+        <table class="table table-hover align-middle mb-0 small">
+          <thead class="table-light">
+            <tr>
+              <th style="width: 125px;">Waktu</th>
+              <th>Admin</th>
+              <th>Kategori & Mitra</th>
+              <th>Uraian & Tindak Lanjut</th>
+              <th>Bukti</th>
+              <th class="text-end">Aksi</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for act in aktivitas.activities %}
+            <tr>
+              <td class="text-nowrap">
+                <div class="fw-semibold">{{ act.activity_date }}</div>
+                <div class="text-muted" style="font-size: 11px;">{{ act.activity_time }}</div>
+              </td>
+              <td>
+                <div class="fw-semibold">{{ act.admin_name }}</div>
+                <div class="text-muted" style="font-size: 11px;">{{ act.admin_email }}</div>
+              </td>
+              <td>
+                <span class="badge bg-success-subtle text-success border">{{ act.kategori }}</span>
+                <div class="text-muted mt-1" style="font-size: 11px;">{{ act.target_mitra or 'Umum / Semua Mitra' }}</div>
+              </td>
+              <td style="min-width: 240px;">
+                <div>{{ act.uraian }}</div>
+                {% if act.tindak_lanjut %}
+                <div class="text-muted mt-1" style="font-size: 11px;"><strong>Tindak lanjut:</strong> {{ act.tindak_lanjut }}</div>
+                {% endif %}
+              </td>
+              <td class="text-nowrap">
+                {% if act.foto_drive_url %}
+                  <a href="{{ act.foto_drive_url }}" target="_blank" class="text-decoration-none"><i class="bi bi-image me-1"></i>Drive</a>
+                {% elif act.foto_local_path %}
+                  <span class="badge bg-light text-dark border">Foto Lokal</span>
+                {% else %}-{% endif %}
+              </td>
+              <td class="text-end">
+                <form method="POST" action="/admin/activities/delete/{{ act.id }}" class="d-inline" onsubmit="return confirm('Hapus catatan kegiatan ini?')">
+                  <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
+                </form>
+              </td>
+            </tr>
+            {% else %}
+            <tr><td colspan="6" class="text-center text-muted py-4">Belum ada catatan kegiatan pengawasan admin.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+
+    {% else %}
+    <!-- SUB-TAB 2: AUDIT LOG SISTEM OTOMATIS -->
+    <div class="card shadow-sm border-0 mb-3">
+      <div class="card-body py-2 px-3">
+        <form method="GET" action="/admin" class="row g-2 align-items-end">
+          <input type="hidden" name="tab" value="aktivitas">
+          <input type="hidden" name="subtab" value="audit">
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Filter Admin</label>
+            <select name="filter_admin_id" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Admin --</option>
+              {% for adm in aktivitas.admin_list %}
+              <option value="{{ adm.id }}" {% if aktivitas.filter_admin_id == adm.id %}selected{% endif %}>{{ adm.nama_petugas }} ({{ adm.email }})</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Jenis Aksi</label>
+            <select name="filter_action" class="form-select form-select-sm" onchange="this.form.submit()">
+              <option value="">-- Semua Aksi --</option>
+              {% for act_type in aktivitas.action_types %}
+              <option value="{{ act_type }}" {% if aktivitas.filter_action == act_type %}selected{% endif %}>{{ act_type }}</option>
+              {% endfor %}
+            </select>
+          </div>
+          <div class="col-md-4">
+            <label class="form-label small fw-semibold mb-1">Tanggal</label>
+            <input type="date" name="filter_date" class="form-control form-control-sm" value="{{ aktivitas.filter_date }}" onchange="this.form.submit()">
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <div class="card shadow-sm border-0">
+      <div class="table-responsive" style="max-height: 68vh;">
+        <table class="table table-hover table-sm align-middle mb-0 small">
+          <thead class="table-light sticky-top">
+            <tr>
+              <th class="text-nowrap">Waktu</th>
+              <th>Admin</th>
+              <th>Aksi</th>
+              <th>Target</th>
+              <th>Detail</th>
+            </tr>
+          </thead>
+          <tbody>
+            {% for lg in aktivitas.audit_logs %}
+            <tr>
+              <td class="text-nowrap font-monospace" style="font-size: 11.5px;">{{ lg.created_at }}</td>
+              <td class="text-nowrap">
+                <div class="fw-semibold">{{ lg.actor_name }}</div>
+                <div class="text-muted" style="font-size: 11px;">{{ lg.actor_email }}</div>
+              </td>
+              <td class="text-nowrap">
+                {% if 'DELETE' in lg.action %}
+                  <span class="badge bg-danger">{{ lg.action }}</span>
+                {% elif 'SQL' in lg.action or 'BACKUP' in lg.action %}
+                  <span class="badge bg-warning text-dark">{{ lg.action }}</span>
+                {% elif lg.action in ('LOGIN', 'LOGOUT') %}
+                  <span class="badge bg-primary">{{ lg.action }}</span>
+                {% else %}
+                  <span class="badge bg-success">{{ lg.action }}</span>
+                {% endif %}
+              </td>
+              <td class="text-nowrap"><code>{{ lg.target or '-' }}</code></td>
+              <td style="min-width: 220px;">{{ lg.detail }}</td>
+            </tr>
+            {% else %}
+            <tr><td colspan="5" class="text-center text-muted py-4">Belum ada catatan audit log.</td></tr>
+            {% endfor %}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    {% endif %}
+
+    <!-- ============================================================ -->
     <!-- TAB 1: KELOLA DAFTAR EMAIL & PETUGAS                         -->
     <!-- ============================================================ -->
     {% elif active_tab == 'users' %}
@@ -1224,6 +1472,37 @@
   </div>
 </div>
 
+<!-- MODAL GANTI PASSWORD ADMIN -->
+<div class="modal fade" id="adminPasswordModal" tabindex="-1" aria-hidden="true">
+  <div class="modal-dialog modal-sm modal-dialog-centered">
+    <form id="formAdminChangePassword" class="modal-content">
+      <div class="modal-header py-2">
+        <h6 class="modal-title fw-bold"><i class="bi bi-key text-warning me-1"></i> Ganti Password Admin</h6>
+        <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+      </div>
+      <div class="modal-body small">
+        <div id="adminPwdAlert" class="alert py-2 small d-none mb-2"></div>
+        <div class="mb-2">
+          <label class="form-label fw-semibold mb-1">Password Lama</label>
+          <input type="password" name="old_password" class="form-control form-control-sm" autocomplete="current-password" required>
+        </div>
+        <div class="mb-2">
+          <label class="form-label fw-semibold mb-1">Password Baru</label>
+          <input type="password" name="new_password" class="form-control form-control-sm" autocomplete="new-password" required>
+        </div>
+        <div class="mb-1">
+          <label class="form-label fw-semibold mb-1">Konfirmasi Password Baru</label>
+          <input type="password" name="confirm_password" class="form-control form-control-sm" autocomplete="new-password" required>
+        </div>
+      </div>
+      <div class="modal-footer py-2">
+        <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+        <button type="submit" id="adminPwdSubmitBtn" class="btn btn-success btn-sm fw-semibold">Simpan Password</button>
+      </div>
+    </form>
+  </div>
+</div>
+
 <!-- POPUP PROGRESS UPLOAD -->
 <div id="uploadProgressOverlay" class="upload-overlay" role="dialog" aria-modal="true" aria-labelledby="uploadModalTitle">
   <div class="card shadow-lg border-0" style="max-width: 430px; width: 100%; border-radius: 14px;">
@@ -1339,6 +1618,30 @@ uploadPopup.closeBtn.addEventListener('click', () => {
   else uploadPopup.close();
 });
 
+const formAdminChangePassword = document.getElementById('formAdminChangePassword');
+if (formAdminChangePassword) {
+  formAdminChangePassword.addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const alertEl = document.getElementById('adminPwdAlert');
+    const btn = document.getElementById('adminPwdSubmitBtn');
+    btn.disabled = true;
+    alertEl.classList.add('d-none');
+    try {
+      const fd = new FormData(formAdminChangePassword);
+      const res = await fetch('/admin/change-password', { method: 'POST', body: fd });
+      const data = await res.json();
+      alertEl.textContent = data.message || data.detail || 'Selesai';
+      alertEl.className = res.ok ? 'alert alert-success py-2 small mb-2' : 'alert alert-danger py-2 small mb-2';
+      if (res.ok) formAdminChangePassword.reset();
+    } catch (_) {
+      alertEl.textContent = 'Gagal menghubungi server.';
+      alertEl.className = 'alert alert-danger py-2 small mb-2';
+    } finally {
+      btn.disabled = false;
+    }
+  });
+}
+
 const formImportExcel = document.getElementById('formImportExcel');
 if (formImportExcel) {
   formImportExcel.addEventListener('submit', (ev) => {
@@ -1449,6 +1752,18 @@ try {
   const mEl = document.getElementById('monitorDataJson');
   if (mEl) monitorMatrixData = JSON.parse(mEl.textContent || '[]');
 } catch (_) {}
+
+const adminLiveClockEl = document.getElementById('adminLiveClock');
+if (adminLiveClockEl) {
+  const baseLbl = adminLiveClockEl.textContent.trim();
+  const tickAdm = () => {
+    const now = new Date();
+    const t = [now.getHours(), now.getMinutes(), now.getSeconds()].map(n => String(n).padStart(2, '0')).join(':');
+    adminLiveClockEl.textContent = `${baseLbl} • ${t}`;
+  };
+  tickAdm();
+  setInterval(tickAdm, 1000);
+}
 
 const monitorSearchEl = document.getElementById('monitorSearch');
 if (monitorSearchEl) {
