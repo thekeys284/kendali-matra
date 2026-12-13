@@ -1397,6 +1397,13 @@ async def admin_panel(
     conn.close()
 
     monitoring_data = build_admin_monitoring(filter_kab=filter_kab, monitor_view=monitor_view) if tab == "monitoring" else None
+    if tab == "monitoring" and monitoring_data is not None:
+        log_admin_activity(
+            user,
+            "VIEW_MONITORING",
+            target=filter_kab or "Semua Kabupaten/Kota",
+            detail=f"Membuka Monitoring Petugas (indikator={monitoring_data['monitor_view']}, total={monitoring_data['summary']['total_petugas']} petugas)"
+        )
 
     progress_harian_data = None
     mitra_detail = None
@@ -1424,8 +1431,20 @@ async def admin_panel(
                     "view_mode": clean_mode,
                     "jenis_filter": clean_jenis,
                 }
+                log_admin_activity(
+                    user,
+                    "INSPECT_PROGRESS_MITRA",
+                    target=f"{mu_dict['nama_petugas']} ({mu_dict['email']})",
+                    detail=f"Memeriksa detail progress harian {mu_dict['nama_petugas']} (tanggal={clean_fdate or 'Semua'}, mode={clean_mode}, jenis={clean_jenis})"
+                )
         if not mitra_detail:
             progress_harian_data = build_admin_progress_harian(filter_kab=filter_kab)
+            log_admin_activity(
+                user,
+                "VIEW_PROGRESS_HARIAN",
+                target=filter_kab or "Semua Mitra",
+                detail=f"Membuka Monitoring Progress Harian ({progress_harian_data['summary']['total_mitra']} mitra)"
+            )
 
     for dr in daily_rows:
         for cat in ("usaha", "individu", "keluarga"):
@@ -1552,7 +1571,7 @@ async def admin_export_progress_harian_excel(
         pd.DataFrame(rows_out).to_excel(writer, index=False, sheet_name="Progress_Mitra")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_admin_activity(admin, "DB_BACKUP_DOWNLOAD", target=f"laporan_pes_backup_{stamp}.db", detail="Admin mengunduh backup database SQLite")
+    log_admin_activity(admin, "EXPORT_PROGRESS_HARIAN", target=f"Monitoring_Progress_Harian_Mitra_{stamp}.xlsx", detail="Admin mengunduh rekap Excel Monitoring Progress Harian Mitra")
     return Response(
         content=buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -1616,7 +1635,7 @@ async def admin_export_monitoring_excel(
         pd.DataFrame(rekap_rows).to_excel(writer, index=False, sheet_name="Rekap_Per_Petugas")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    log_admin_activity(admin, "DB_BACKUP_DOWNLOAD", target=f"laporan_pes_backup_{stamp}.db", detail="Admin mengunduh backup database SQLite")
+    log_admin_activity(admin, "EXPORT_MONITORING", target=f"Monitoring_Administrasi_Petugas_{stamp}.xlsx", detail="Admin mengunduh rekap Excel Monitoring Administrasi Petugas")
     return Response(
         content=buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
@@ -2133,6 +2152,25 @@ async def admin_change_password(
 
     log_admin_activity(admin, "PASSWORD_CHANGE", target=admin["email"], detail="Admin mengganti password akunnya sendiri")
     return JSONResponse({"status": "success", "message": "Password admin berhasil diperbarui!"})
+
+
+@app.post("/admin/audit/log-inspect")
+async def admin_log_inspect(
+    action: str = Form("INSPECT_ADMINISTRASI"),
+    target: str = Form(""),
+    detail: str = Form(""),
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    allowed_actions = {"INSPECT_ADMINISTRASI", "INSPECT_PROGRESS_MITRA"}
+    act = action.strip().upper()
+    if act not in allowed_actions:
+        act = "INSPECT_ADMINISTRASI"
+    log_admin_activity(admin, act, target=target, detail=detail)
+    return JSONResponse({"status": "success"})
 
 
 @app.post("/admin/activities/save")

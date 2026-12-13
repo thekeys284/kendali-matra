@@ -991,6 +991,8 @@
                   <span class="badge bg-danger">{{ lg.action }}</span>
                 {% elif 'SQL' in lg.action or 'BACKUP' in lg.action %}
                   <span class="badge bg-warning text-dark">{{ lg.action }}</span>
+                {% elif 'VIEW_' in lg.action or 'INSPECT_' in lg.action %}
+                  <span class="badge bg-info-subtle text-dark border border-info-subtle">{{ lg.action }}</span>
                 {% elif lg.action in ('LOGIN', 'LOGOUT') %}
                   <span class="badge bg-primary">{{ lg.action }}</span>
                 {% else %}
@@ -1800,6 +1802,15 @@ function openMonitorDetail(rowIdx, cellIdx) {
   document.getElementById('mdTitle').textContent = row.nama_petugas;
   document.getElementById('mdSubtitle').textContent = `${c.full_label} • ${row.kabupaten_kota} (${c.score}/5 lengkap)`;
   document.getElementById('mdEditLink').href = `/admin?tab=database&filter_user_id=${row.id}`;
+
+  // Catat otomatis ke Audit Log bahwa admin memeriksa detail input administrasi petugas tanggal ini
+  try {
+    const fdLog = new FormData();
+    fdLog.append('action', 'INSPECT_ADMINISTRASI');
+    fdLog.append('target', `${row.nama_petugas} (${c.iso_date})`);
+    fdLog.append('detail', `Memeriksa kelengkapan administrasi ${row.nama_petugas} tanggal ${c.full_label} (${c.score}/5)`);
+    fetch('/admin/audit/log-inspect', { method: 'POST', body: fdLog, keepalive: true }).catch(() => {});
+  } catch (_) {}
 
   const renderFileRow = (label, has, src, url, needsConfirm) => {
     if (!has) return `<li class="list-group-item d-flex justify-content-between align-items-center"><span>${label}</span><span class="badge bg-secondary">Belum Upload</span></li>`;
