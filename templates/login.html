@@ -15,6 +15,12 @@
         <p class="text-muted small mb-0">Masuk menggunakan email dan password Anda</p>
       </div>
 
+      {% if info %}
+      <div class="alert alert-warning py-2 small" role="alert">
+        <i class="bi bi-clock-history me-1"></i> {{ info }}
+      </div>
+      {% endif %}
+
       {% if error %}
       <div class="alert alert-danger py-2 small" role="alert">
         <i class="bi bi-exclamation-circle me-1"></i> {{ error }}

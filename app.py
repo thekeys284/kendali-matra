@@ -3,18 +3,26 @@ import os
 import re
 import hmac
 import json
+import time
 import base64
 import shutil
+import socket
 import hashlib
 import secrets
 import sqlite3
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import quote_plus
 from datetime import datetime, date, timedelta
 from typing import List, Optional
 
 import pandas as pd
 import requests
+try:
+    import urllib3.util.connection as _urllib3_cn
+    _urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
+except Exception:
+    pass
 from PIL import Image
 from pypdf import PdfReader
 from docx import Document
@@ -40,6 +48,11 @@ os.makedirs(GENERATED_DIR, exist_ok=True)
 
 DEFAULT_GAS_URL = "https://script.google.com/macros/s/AKfycbyRxVg_mq0pZjXTHIeaLR2o28nSf4jGGkIYVIQskZf7ujbRwZDcbZ2PIEj8T5Widiz6/exec"
 DEFAULT_DRIVE_FOLDER_URL = "https://drive.google.com/drive/folders/1jFE5PPJfP8F4jbm1xIbmSMsMjTxFVRbG"
+
+SESSION_IDLE_MINUTES = int(os.getenv("SESSION_IDLE_MINUTES", "30"))
+SESSION_MAX_HOURS = int(os.getenv("SESSION_MAX_HOURS", "12"))
+SESSION_IDLE_SECONDS = SESSION_IDLE_MINUTES * 60
+SESSION_MAX_SECONDS = SESSION_MAX_HOURS * 3600
 
 
 def hash_password(password: str) -> str:
@@ -70,19 +83,29 @@ def init_db():
             provinsi TEXT DEFAULT 'Jawa Timur',
             kabupaten_kota TEXT DEFAULT 'Madiun',
             waktu_pelaksanaan TEXT DEFAULT '9 - 31 Desember 2026',
-            tembusan TEXT DEFAULT 'Kepala BPS Kabupaten/Kota'
+            tembusan TEXT DEFAULT 'Kepala BPS Kabupaten/Kota',
+            active_session_id TEXT DEFAULT '',
+            session_started_at INTEGER DEFAULT 0,
+            session_last_seen INTEGER DEFAULT 0
         )
     """)
 
-    # Migrasi otomatis jika tabel users lama belum punya kolom password_hash / nik / sobat_id / sls_dikerjakan
+    # Migrasi otomatis jika tabel users lama belum punya kolom tambahan
     cols = [row[1] for row in c.execute("PRAGMA table_info(users)").fetchall()]
     if "password_hash" not in cols:
         c.execute("ALTER TABLE users ADD COLUMN password_hash TEXT DEFAULT ''")
         c.execute("UPDATE users SET password_hash = ? WHERE role = 'admin'", (hash_password("admin"),))
         c.execute("UPDATE users SET password_hash = ? WHERE role != 'admin'", (hash_password("user"),))
-    for ucol in ("nik", "sobat_id", "sls_dikerjakan"):
+    for ucol, udef in [
+        ("nik", "TEXT DEFAULT ''"),
+        ("sobat_id", "TEXT DEFAULT ''"),
+        ("sls_dikerjakan", "TEXT DEFAULT ''"),
+        ("active_session_id", "TEXT DEFAULT ''"),
+        ("session_started_at", "INTEGER DEFAULT 0"),
+        ("session_last_seen", "INTEGER DEFAULT 0"),
+    ]:
         if ucol not in cols:
-            c.execute(f"ALTER TABLE users ADD COLUMN {ucol} TEXT DEFAULT ''")
+            c.execute(f"ALTER TABLE users ADD COLUMN {ucol} {udef}")
 
     c.execute("""
         CREATE TABLE IF NOT EXISTS app_settings (
@@ -194,6 +217,7 @@ init_db()
 
 def get_db():
     conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA busy_timeout = 30000;")
     conn.row_factory = sqlite3.Row
     return conn
 
@@ -242,12 +266,22 @@ def get_session_secret() -> str:
 
 def create_session_token(email: str) -> str:
     email_clean = email.strip().lower()
-    payload = base64.urlsafe_b64encode(email_clean.encode("utf-8")).decode("ascii")
+    sid = secrets.token_hex(16)
+    now_ts = int(time.time())
+    conn = get_db()
+    conn.execute(
+        "UPDATE users SET active_session_id = ?, session_started_at = ?, session_last_seen = ? WHERE LOWER(email) = LOWER(?)",
+        (sid, now_ts, now_ts, email_clean)
+    )
+    conn.commit()
+    conn.close()
+    raw = f"{email_clean}|{sid}"
+    payload = base64.urlsafe_b64encode(raw.encode("utf-8")).decode("ascii")
     sig = hmac.new(get_session_secret().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
     return f"{payload}.{sig}"
 
 
-def verify_session_token(token: Optional[str]) -> Optional[str]:
+def verify_session_token(token: Optional[str]) -> Optional[tuple[str, str]]:
     if not token or "." not in token:
         return None
     try:
@@ -255,9 +289,22 @@ def verify_session_token(token: Optional[str]) -> Optional[str]:
         expected_sig = hmac.new(get_session_secret().encode("utf-8"), payload.encode("utf-8"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected_sig):
             return None
-        return base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8")
+        decoded = base64.urlsafe_b64decode(payload.encode("ascii")).decode("utf-8")
+        if "|" not in decoded:
+            return None
+        email, sid = decoded.rsplit("|", 1)
+        if not email or not sid:
+            return None
+        return email, sid
     except Exception:
         return None
+
+
+def clear_user_session(user_id: int):
+    conn = get_db()
+    conn.execute("UPDATE users SET active_session_id = '', session_started_at = 0, session_last_seen = 0 WHERE id = ?", (user_id,))
+    conn.commit()
+    conn.close()
 
 
 def get_user_by_email(email: Optional[str]):
@@ -269,11 +316,48 @@ def get_user_by_email(email: Optional[str]):
     return dict(user) if user else None
 
 
+def get_current_user_with_reason(session_token: Optional[str]) -> tuple[Optional[dict], Optional[str]]:
+    if not session_token:
+        return None, None
+    parsed = verify_session_token(session_token)
+    if not parsed:
+        return None, "expired"
+    email, sid = parsed
+    user = get_user_by_email(email)
+    if not user:
+        return None, "expired"
+
+    active_sid = user.get("active_session_id") or ""
+    if not active_sid:
+        return None, "expired"
+    if not hmac.compare_digest(active_sid, sid):
+        return None, "replaced"
+
+    now_ts = int(time.time())
+    started_at = int(user.get("session_started_at") or 0)
+    last_seen = int(user.get("session_last_seen") or 0)
+
+    if started_at and (now_ts - started_at) > SESSION_MAX_SECONDS:
+        clear_user_session(user["id"])
+        return None, "expired"
+    if last_seen and (now_ts - last_seen) > SESSION_IDLE_SECONDS:
+        clear_user_session(user["id"])
+        return None, "idle"
+
+    # Sliding idle timeout: perbarui session_last_seen setiap >= 30 detik aktivitas
+    if (now_ts - last_seen) >= 30:
+        conn = get_db()
+        conn.execute("UPDATE users SET session_last_seen = ? WHERE id = ?", (now_ts, user["id"]))
+        conn.commit()
+        conn.close()
+        user["session_last_seen"] = now_ts
+
+    return user, None
+
+
 def get_current_user(session_token: Optional[str]):
-    email = verify_session_token(session_token)
-    if not email:
-        return None
-    return get_user_by_email(email)
+    user, _ = get_current_user_with_reason(session_token)
+    return user
 
 
 # ==========================================
@@ -302,7 +386,7 @@ def push_file_to_drive(filepath: str, filename: str, mime_type: str, subfolder: 
             "mime_type": mime_type,
             "subfolder": subfolder,
             "file_base64": b64_content
-        }, timeout=45)
+        }, timeout=(8, 25))
         data = res.json()
         if data.get("status") == "success":
             return data.get("file_url", "")
@@ -651,31 +735,47 @@ async def health_check():
     return {"status": "ok"}
 
 
+SESSION_REASON_MESSAGES = {
+    "idle": f"Sesi Anda berakhir otomatis karena tidak ada aktivitas selama {SESSION_IDLE_MINUTES} menit. Silakan login kembali.",
+    "expired": f"Masa sesi login Anda (maks. {SESSION_MAX_HOURS} jam) telah habis. Silakan login kembali.",
+    "replaced": "Akun Anda baru saja login di perangkat/browser lain, sehingga sesi ini otomatis keluar.",
+}
+
+
 @app.get("/", response_class=HTMLResponse)
-async def root(request: Request, session_token: Optional[str] = Cookie(default=None)):
-    user = get_current_user(session_token)
+def root(request: Request, session_token: Optional[str] = Cookie(default=None)):
+    user, reason = get_current_user_with_reason(session_token)
     if not user:
-        return templates.TemplateResponse(request, "login.html", {"error": None, "email": ""})
+        info = SESSION_REASON_MESSAGES.get(reason or "")
+        resp = templates.TemplateResponse(request, "login.html", {"error": None, "info": info, "email": ""})
+        if session_token:
+            resp.delete_cookie("session_token")
+        return resp
     if user["role"] == "admin":
         return RedirectResponse(url="/admin", status_code=302)
     return RedirectResponse(url="/dashboard", status_code=302)
 
 
 @app.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, session_token: Optional[str] = Cookie(default=None)):
-    user = get_current_user(session_token)
+def login_page(request: Request, reason: Optional[str] = None, session_token: Optional[str] = Cookie(default=None)):
+    user, auto_reason = get_current_user_with_reason(session_token)
     if user:
         target_url = "/admin" if user["role"] == "admin" else "/dashboard"
         return RedirectResponse(url=target_url, status_code=302)
-    return templates.TemplateResponse(request, "login.html", {"error": None, "email": ""})
+    info = SESSION_REASON_MESSAGES.get((reason or auto_reason or "").strip().lower())
+    resp = templates.TemplateResponse(request, "login.html", {"error": None, "info": info, "email": ""})
+    if session_token:
+        resp.delete_cookie("session_token")
+    return resp
 
 
 @app.post("/login")
-async def login(request: Request, email: str = Form(...), password: str = Form(...)):
+def login(request: Request, email: str = Form(...), password: str = Form(...)):
     user = get_user_by_email(email)
     if not user or not verify_password(password, user["password_hash"]):
         return templates.TemplateResponse(request, "login.html", {
             "error": "Email atau Password salah. Silakan periksa kembali.",
+            "info": None,
             "email": email.strip()
         })
     target_url = "/admin" if user["role"] == "admin" else "/dashboard"
@@ -687,18 +787,22 @@ async def login(request: Request, email: str = Form(...), password: str = Form(.
         value=create_session_token(user["email"]),
         httponly=True,
         samesite="lax",
-        max_age=86400 * 30
+        max_age=SESSION_MAX_SECONDS
     )
     resp.delete_cookie("user_email")
     return resp
 
 
 @app.get("/logout")
-async def logout(session_token: Optional[str] = Cookie(default=None)):
-    user = get_current_user(session_token)
-    if user and user["role"] == "admin":
-        log_admin_activity(user, "LOGOUT", target=user["email"], detail="Admin keluar dari sistem")
-    resp = RedirectResponse(url="/login", status_code=302)
+def logout(reason: Optional[str] = None, session_token: Optional[str] = Cookie(default=None)):
+    user, _ = get_current_user_with_reason(session_token)
+    if user:
+        if user["role"] == "admin":
+            detail = "Admin keluar otomatis karena idle" if reason == "idle" else "Admin keluar dari sistem"
+            log_admin_activity(user, "LOGOUT", target=user["email"], detail=detail)
+        clear_user_session(user["id"])
+    target = f"/login?reason={reason}" if reason in SESSION_REASON_MESSAGES else "/login"
+    resp = RedirectResponse(url=target, status_code=302)
     resp.delete_cookie("session_token")
     resp.delete_cookie("user_email")
     return resp
@@ -843,7 +947,7 @@ def build_clerical_progress(user_id: int, filter_date: Optional[str] = None, mod
 
 
 @app.get("/dashboard", response_class=HTMLResponse)
-async def dashboard(
+def dashboard(
     request: Request,
     tab: str = "input",
     edit_date: Optional[str] = None,
@@ -852,9 +956,13 @@ async def dashboard(
     jenis: str = "semua",
     session_token: Optional[str] = Cookie(default=None)
 ):
-    user = get_current_user(session_token)
+    user, reason = get_current_user_with_reason(session_token)
     if not user:
-        return RedirectResponse(url="/login", status_code=302)
+        url = f"/login?reason={reason}" if reason in SESSION_REASON_MESSAGES else "/login"
+        resp = RedirectResponse(url=url, status_code=302)
+        if session_token:
+            resp.delete_cookie("session_token")
+        return resp
 
     today_iso = date.today().isoformat()
     target_date = edit_date if edit_date else today_iso
@@ -907,12 +1015,13 @@ async def dashboard(
         "view_mode": clean_mode,
         "jenis_filter": clean_jenis,
         "gas_url": get_setting("gas_url"),
-        "drive_folder_url": get_setting("drive_folder_url")
+        "drive_folder_url": get_setting("drive_folder_url"),
+        "session_idle_minutes": SESSION_IDLE_MINUTES,
     })
 
 
 @app.get("/api/export-clerical-excel")
-async def export_clerical_excel(
+def export_clerical_excel(
     filter_date: Optional[str] = None,
     mode: str = "detail",
     target_user_id: Optional[int] = None,
@@ -1325,7 +1434,7 @@ def build_mitra_daily_trend(user_id: int) -> list[dict]:
 # 6. PANEL ADMIN (KELOLA USER/PASSWORD & DATABASE)
 # ==========================================
 @app.get("/admin", response_class=HTMLResponse)
-async def admin_panel(
+def admin_panel(
     request: Request,
     tab: str = "users",
     filter_user_id: Optional[int] = None,
@@ -1341,9 +1450,13 @@ async def admin_panel(
     filter_action: str = "",
     session_token: Optional[str] = Cookie(default=None)
 ):
-    user = get_current_user(session_token)
+    user, reason = get_current_user_with_reason(session_token)
     if not user or user["role"] != "admin":
-        return RedirectResponse(url="/", status_code=302)
+        url = f"/login?reason={reason}" if (not user and reason in SESSION_REASON_MESSAGES) else "/"
+        resp = RedirectResponse(url=url, status_code=302)
+        if not user and session_token:
+            resp.delete_cookie("session_token")
+        return resp
 
     conn = get_db()
     all_users = [dict(r) for r in conn.execute(
@@ -1528,12 +1641,13 @@ async def admin_panel(
         "db_rows": db_rows,
         "db_path_display": os.path.abspath(DB_PATH),
         "gas_url": get_setting("gas_url"),
-        "drive_folder_url": get_setting("drive_folder_url")
+        "drive_folder_url": get_setting("drive_folder_url"),
+        "session_idle_minutes": SESSION_IDLE_MINUTES,
     })
 
 
 @app.get("/admin/progress-harian/export-excel")
-async def admin_export_progress_harian_excel(
+def admin_export_progress_harian_excel(
     filter_kab: str = "",
     session_token: Optional[str] = Cookie(default=None)
 ):
@@ -1580,7 +1694,7 @@ async def admin_export_progress_harian_excel(
 
 
 @app.get("/admin/monitoring/export-excel")
-async def admin_export_monitoring_excel(
+def admin_export_monitoring_excel(
     filter_kab: str = "",
     monitor_view: str = "semua",
     session_token: Optional[str] = Cookie(default=None)
@@ -1644,7 +1758,7 @@ async def admin_export_monitoring_excel(
 
 
 @app.post("/admin/db/query")
-async def admin_db_query(
+def admin_db_query(
     sql: str = Form(...),
     session_token: Optional[str] = Cookie(default=None)
 ):
@@ -1698,7 +1812,7 @@ async def admin_db_query(
 
 
 @app.get("/admin/db/download")
-async def admin_db_download(session_token: Optional[str] = Cookie(default=None)):
+def admin_db_download(session_token: Optional[str] = Cookie(default=None)):
     admin = get_current_user(session_token)
     if not admin or admin["role"] != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -1733,7 +1847,7 @@ async def admin_db_download(session_token: Optional[str] = Cookie(default=None))
 
 
 @app.post("/admin/users/save")
-async def admin_save_user(
+def admin_save_user(
     user_id: Optional[str] = Form(None),
     email: str = Form(...),
     password: str = Form(""),
@@ -1797,7 +1911,7 @@ async def admin_save_user(
 
 
 @app.post("/admin/users/delete/{target_id}")
-async def admin_delete_user(target_id: int, session_token: Optional[str] = Cookie(default=None)):
+def admin_delete_user(target_id: int, session_token: Optional[str] = Cookie(default=None)):
     admin = get_current_user(session_token)
     if not admin or admin["role"] != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -1820,7 +1934,7 @@ async def admin_delete_user(target_id: int, session_token: Optional[str] = Cooki
 
 
 @app.get("/admin/users/template-excel")
-async def admin_download_user_template(session_token: Optional[str] = Cookie(default=None)):
+def admin_download_user_template(session_token: Optional[str] = Cookie(default=None)):
     admin = get_current_user(session_token)
     if not admin or admin["role"] != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -1876,7 +1990,7 @@ def _clean_cell(val) -> str:
 
 
 @app.post("/admin/users/import-excel")
-async def admin_import_users_excel(
+def admin_import_users_excel(
     request: Request,
     excel_file: UploadFile = File(...),
     session_token: Optional[str] = Cookie(default=None)
@@ -1900,7 +2014,7 @@ async def admin_import_users_excel(
         return error_resp("Format file harus .xlsx, .xls, atau .csv")
 
     try:
-        raw_bytes = await excel_file.read()
+        raw_bytes = excel_file.file.read()
         if ext == ".csv":
             df = pd.read_csv(io.BytesIO(raw_bytes), dtype=str)
         else:
@@ -2027,7 +2141,7 @@ async def admin_import_users_excel(
 
 
 @app.post("/admin/daily/save")
-async def admin_save_daily(
+def admin_save_daily(
     daily_id: Optional[str] = Form(None),
     target_user_id: int = Form(...),
     report_date: str = Form(...),
@@ -2091,7 +2205,7 @@ async def admin_save_daily(
 
 
 @app.post("/admin/daily/delete/{daily_id}")
-async def admin_delete_daily(daily_id: int, session_token: Optional[str] = Cookie(default=None)):
+def admin_delete_daily(daily_id: int, session_token: Optional[str] = Cookie(default=None)):
     admin = get_current_user(session_token)
     if not admin or admin["role"] != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -2110,7 +2224,7 @@ async def admin_delete_daily(daily_id: int, session_token: Optional[str] = Cooki
 
 
 @app.post("/admin/settings/save")
-async def admin_save_settings(
+def admin_save_settings(
     gas_url: str = Form(""),
     drive_folder_url: str = Form(""),
     session_token: Optional[str] = Cookie(default=None)
@@ -2128,7 +2242,7 @@ async def admin_save_settings(
 
 
 @app.post("/admin/change-password")
-async def admin_change_password(
+def admin_change_password(
     old_password: str = Form(...),
     new_password: str = Form(...),
     confirm_password: str = Form(...),
@@ -2155,7 +2269,7 @@ async def admin_change_password(
 
 
 @app.post("/admin/audit/log-inspect")
-async def admin_log_inspect(
+def admin_log_inspect(
     action: str = Form("INSPECT_ADMINISTRASI"),
     target: str = Form(""),
     detail: str = Form(""),
@@ -2174,7 +2288,10 @@ async def admin_log_inspect(
 
 
 @app.post("/admin/activities/save")
-async def admin_save_activity(
+def admin_save_activity(
+    activity_id: Optional[str] = Form(None),
+    activity_date: Optional[str] = Form(None),
+    activity_time: Optional[str] = Form(None),
     kategori: str = Form(...),
     target_mitra: str = Form(""),
     uraian: str = Form(...),
@@ -2191,8 +2308,8 @@ async def admin_save_activity(
         return RedirectResponse(url="/admin?tab=aktivitas&subtab=kegiatan", status_code=302)
 
     now_dt = datetime.now()
-    act_date = now_dt.strftime("%Y-%m-%d")
-    act_time = now_dt.strftime("%H:%M:%S")
+    act_date = (activity_date or "").strip() or now_dt.strftime("%Y-%m-%d")
+    act_time = (activity_time or "").strip() or now_dt.strftime("%H:%M:%S")
     created_at = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     foto_local = None
@@ -2212,30 +2329,53 @@ async def admin_save_activity(
                 os.remove(raw_path)
 
     conn = get_db()
-    conn.execute("""
-        INSERT INTO admin_activities (
-            admin_id, admin_name, admin_email, activity_date, activity_time,
-            kategori, target_mitra, uraian, tindak_lanjut, foto_local_path, foto_drive_url, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        admin["id"], admin["nama_petugas"], admin["email"], act_date, act_time,
-        kategori.strip(), target_mitra.strip(), uraian_clean, tindak_lanjut.strip(),
-        foto_local, foto_drive, created_at
-    ))
-    conn.commit()
-    conn.close()
-
-    log_admin_activity(
-        admin,
-        "ACTIVITY_ADD",
-        target=f"{kategori.strip()} ({target_mitra.strip() or 'Umum'})",
-        detail=uraian_clean[:200]
-    )
+    if activity_id and activity_id.strip():
+        aid = int(activity_id)
+        if foto_local:
+            conn.execute("""
+                UPDATE admin_activities
+                SET activity_date=?, activity_time=?, kategori=?, target_mitra=?, uraian=?, tindak_lanjut=?,
+                    foto_local_path=?, foto_drive_url=COALESCE(NULLIF(?, ''), foto_drive_url)
+                WHERE id=?
+            """, (act_date, act_time, kategori.strip(), target_mitra.strip(), uraian_clean, tindak_lanjut.strip(), foto_local, foto_drive or "", aid))
+        else:
+            conn.execute("""
+                UPDATE admin_activities
+                SET activity_date=?, activity_time=?, kategori=?, target_mitra=?, uraian=?, tindak_lanjut=?
+                WHERE id=?
+            """, (act_date, act_time, kategori.strip(), target_mitra.strip(), uraian_clean, tindak_lanjut.strip(), aid))
+        conn.commit()
+        conn.close()
+        log_admin_activity(
+            admin,
+            "ACTIVITY_EDIT",
+            target=f"activity_id={aid} ({act_date})",
+            detail=f"Edit kegiatan ({kategori.strip()}): {uraian_clean[:180]}"
+        )
+    else:
+        conn.execute("""
+            INSERT INTO admin_activities (
+                admin_id, admin_name, admin_email, activity_date, activity_time,
+                kategori, target_mitra, uraian, tindak_lanjut, foto_local_path, foto_drive_url, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """, (
+            admin["id"], admin["nama_petugas"], admin["email"], act_date, act_time,
+            kategori.strip(), target_mitra.strip(), uraian_clean, tindak_lanjut.strip(),
+            foto_local, foto_drive, created_at
+        ))
+        conn.commit()
+        conn.close()
+        log_admin_activity(
+            admin,
+            "ACTIVITY_ADD",
+            target=f"{kategori.strip()} ({act_date})",
+            detail=uraian_clean[:200]
+        )
     return RedirectResponse(url="/admin?tab=aktivitas&subtab=kegiatan&msg=saved", status_code=302)
 
 
 @app.post("/admin/activities/delete/{act_id}")
-async def admin_delete_activity(act_id: int, session_token: Optional[str] = Cookie(default=None)):
+def admin_delete_activity(act_id: int, session_token: Optional[str] = Cookie(default=None)):
     admin = get_current_user(session_token)
     if not admin or admin["role"] != "admin":
         raise HTTPException(status_code=403, detail="Forbidden")
@@ -2261,7 +2401,7 @@ async def admin_delete_activity(act_id: int, session_token: Optional[str] = Cook
 
 
 @app.get("/admin/activities/export-excel")
-async def admin_export_activities_excel(
+def admin_export_activities_excel(
     filter_admin_id: Optional[int] = None,
     filter_date: Optional[str] = None,
     session_token: Optional[str] = Cookie(default=None)
@@ -2314,7 +2454,7 @@ async def admin_export_activities_excel(
 
 
 @app.get("/admin/audit-logs/export-excel")
-async def admin_export_audit_logs_excel(
+def admin_export_audit_logs_excel(
     filter_admin_id: Optional[int] = None,
     filter_action: str = "",
     filter_date: Optional[str] = None,
@@ -2371,7 +2511,7 @@ async def admin_export_audit_logs_excel(
 # 7. API SIMPAN PER GRID PETUGAS (PRESENSI, FOTO, FILE)
 # ==========================================
 @app.post("/api/save-presensi")
-async def save_presensi(
+def save_presensi(
     report_date: Optional[str] = Form(None),
     presensi_status: str = Form(...),
     presensi_catatan: str = Form(""),
@@ -2408,7 +2548,7 @@ async def save_presensi(
 
 
 @app.post("/api/save-foto")
-async def save_foto(
+def save_foto(
     report_date: str = Form(...),
     foto_caption: str = Form(""),
     photo: UploadFile = File(...),
@@ -2445,15 +2585,20 @@ async def save_foto(
     conn.commit()
     conn.close()
 
+    msg = (
+        "Foto berhasil dikompres, disimpan, & diupload ke Drive!"
+        if drive_url
+        else "Foto berhasil dikompres & disimpan di server (upload ke Google Drive sedang gagal/timeout)."
+    )
     return JSONResponse({
         "status": "success",
-        "message": "Foto berhasil dikompres, disimpan, & diupload ke Drive!",
+        "message": msg,
         "drive_url": drive_url
     })
 
 
 @app.post("/api/save-files")
-async def save_files(
+def save_files(
     report_date: str = Form(...),
     problems: List[str] = Form([]),
     solutions: List[str] = Form([]),
@@ -2466,6 +2611,8 @@ async def save_files(
 
     updates = {}
     uploaded_summary = []
+    parsed_items = []
+    allowed_codes = extract_sls_codes(user.get("sls_dikerjakan"))
 
     for f in matching_files:
         if not f.filename:
@@ -2480,7 +2627,6 @@ async def save_files(
         except ValueError as e:
             return JSONResponse({"status": "error", "message": str(e)}, status_code=400)
 
-        allowed_codes = extract_sls_codes(user.get("sls_dikerjakan"))
         filtered_rows, excluded_count = filter_rows_for_user(rows, user)
         if allowed_codes and not filtered_rows:
             return JSONResponse({
@@ -2494,14 +2640,53 @@ async def save_files(
         file_source = "pdf" if ext == ".pdf" else "excel"
         mime = "application/pdf" if ext == ".pdf" else "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         drive_name = f"Matching_{cat.capitalize()}_{report_date}_{user['nama_petugas'].replace(' ', '_')}{ext}"
-        drive_url = push_file_to_drive(temp_path, drive_name, mime, f"File_Matching_{cat.capitalize()}")
+        parsed_items.append({
+            "cat": cat,
+            "temp_path": temp_path,
+            "drive_name": drive_name,
+            "mime": mime,
+            "subfolder": f"File_Matching_{cat.capitalize()}",
+            "file_source": file_source,
+            "filtered_rows": filtered_rows,
+            "excluded_count": excluded_count,
+        })
 
+    # Upload ke Google Drive secara paralel agar total waktu tetap cepat & tidak memicu timeout
+    drive_urls = [""] * len(parsed_items)
+    if parsed_items:
+        with ThreadPoolExecutor(max_workers=min(3, len(parsed_items))) as pool:
+            futures = [
+                pool.submit(
+                    push_file_to_drive,
+                    item["temp_path"],
+                    item["drive_name"],
+                    item["mime"],
+                    item["subfolder"],
+                )
+                for item in parsed_items
+            ]
+            for idx, fut in enumerate(futures):
+                try:
+                    drive_urls[idx] = fut.result()
+                except Exception as e:
+                    print("Parallel drive upload error:", e)
+                    drive_urls[idx] = ""
+
+    drive_failed = 0
+    for idx, item in enumerate(parsed_items):
+        cat = item["cat"]
+        filtered_rows = item["filtered_rows"]
+        excluded_count = item["excluded_count"]
+        file_source = item["file_source"]
+        drive_url = drive_urls[idx]
         incomplete = is_matching_rows_incomplete(filtered_rows)
         updates[f"{cat}_json"] = json.dumps(filtered_rows)
         updates[f"{cat}_source"] = file_source
         updates[f"{cat}_excel_confirmed"] = 0 if incomplete else 1
         if drive_url:
             updates[f"{cat}_drive_url"] = drive_url
+        else:
+            drive_failed += 1
         filter_info = f", {len(filtered_rows)} SLS sesuai tugas" + (f" ({excluded_count} SLS lain disaring)" if excluded_count > 0 else "") if allowed_codes else ""
         uploaded_summary.append(
             f"{cat.capitalize()} ({file_source.upper()}{filter_info}{' — Belum Lengkap' if incomplete else ''})"
@@ -2531,15 +2716,16 @@ async def save_files(
 
     has_incomplete = any("Belum Lengkap" in s for s in uploaded_summary)
     extra_note = " Ada data yang belum lengkap sesuai Lampiran 3 — silakan lengkapi & konfirmasi lewat modal isian." if has_incomplete else ""
+    drive_note = " (catatan: upload ke Google Drive sebagian/seluruhnya gagal atau timeout, data tetap aman tersimpan di server)" if drive_failed else ""
     return JSONResponse({
         "status": "success",
         "has_incomplete": has_incomplete,
-        "message": f"Data ({', '.join(uploaded_summary)}) berhasil diparsing, disimpan ke DB & Drive!{extra_note}"
+        "message": f"Data ({', '.join(uploaded_summary)}) berhasil diparsing & disimpan ke DB!{drive_note}{extra_note}"
     })
 
 
 @app.get("/api/daily-matching-rows")
-async def get_daily_matching_rows(
+def get_daily_matching_rows(
     report_date: str,
     category: str,
     target_user_id: Optional[int] = None,
@@ -2681,7 +2867,7 @@ async def save_excel_confirmation(
 
 
 @app.post("/api/delete-daily-file")
-async def delete_daily_file(
+def delete_daily_file(
     report_date: str = Form(...),
     item_type: str = Form(...),
     target_user_id: Optional[int] = Form(None),
@@ -2732,7 +2918,7 @@ async def delete_daily_file(
 
 
 @app.post("/api/confirm-excel")
-async def confirm_excel_entry(
+def confirm_excel_entry(
     report_date: str = Form(...),
     category: str = Form(...),
     confirmed: int = Form(1),
@@ -2775,7 +2961,7 @@ async def confirm_excel_entry(
 
 
 @app.post("/api/update-profile")
-async def update_profile(
+def update_profile(
     nama_petugas: str = Form(...),
     new_password: str = Form(""),
     provinsi: str = Form(...),
@@ -2852,7 +3038,7 @@ def aggregate_rows(rows: list[dict]) -> dict:
 
 
 @app.post("/api/generate-docx")
-async def generate_docx_endpoint(
+def generate_docx_endpoint(
     mode_tabel: str = Form("detail"),
     push_drive: bool = Form(True),
     target_user_id: Optional[int] = Form(None),
@@ -2969,7 +3155,7 @@ async def generate_docx_endpoint(
 
 
 @app.get("/download-docx/{filename}")
-async def download_docx(filename: str, session_token: Optional[str] = Cookie(default=None)):
+def download_docx(filename: str, session_token: Optional[str] = Cookie(default=None)):
     if not get_current_user(session_token):
         raise HTTPException(status_code=401, detail="Unauthorized")
     path = os.path.join(GENERATED_DIR, os.path.basename(filename))

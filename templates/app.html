@@ -1217,6 +1217,21 @@ async function generateDocx(btn) {
     }
   }
 }
+
+// Auto-logout jika tidak ada aktivitas di browser selama batas idle (default 30 menit)
+(function initIdleLogout() {
+  const idleMs = {{ session_idle_minutes | default(30) }} * 60 * 1000;
+  let lastActivity = Date.now();
+  const markActive = () => { lastActivity = Date.now(); };
+  ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'].forEach(ev => {
+    window.addEventListener(ev, markActive, { passive: true });
+  });
+  setInterval(() => {
+    if (Date.now() - lastActivity >= idleMs) {
+      window.location.href = '/logout?reason=idle';
+    }
+  }, 15000);
+})();
 </script>
 </body>
 </html>

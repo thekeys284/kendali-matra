@@ -811,12 +811,16 @@
     <!-- FORM INPUT KEGIATAN PENGAWASAN HARIAN ADMIN -->
     <div class="card shadow-sm border-0 mb-4">
       <div class="card-header bg-white py-2 d-flex justify-content-between align-items-center">
-        <span class="fw-bold small text-success"><i class="bi bi-plus-circle me-1"></i> Catat Kegiatan Pengawasan Hari Ini</span>
+        <span class="fw-bold small text-success"><i class="bi bi-plus-circle me-1"></i> Catat Kegiatan Pengawasan Harian</span>
         <span class="badge bg-success-subtle text-success border" id="adminLiveClock">{{ aktivitas.today_label }}</span>
       </div>
       <div class="card-body">
         <form method="POST" action="/admin/activities/save" enctype="multipart/form-data" class="row g-3 small">
-          <div class="col-md-4">
+          <div class="col-md-3">
+            <label class="form-label fw-semibold mb-1">Tanggal Kegiatan</label>
+            <input type="date" name="activity_date" class="form-control form-control-sm" value="{{ aktivitas.today_iso }}" required>
+          </div>
+          <div class="col-md-3">
             <label class="form-label fw-semibold mb-1">Kategori Pengawasan</label>
             <select name="kategori" class="form-select form-select-sm" required>
               <option value="Supervisi Mitra">Supervisi Mitra</option>
@@ -826,7 +830,7 @@
               <option value="Lainnya">Lainnya</option>
             </select>
           </div>
-          <div class="col-md-4">
+          <div class="col-md-3">
             <label class="form-label fw-semibold mb-1">Mitra / Wilayah Terkait <span class="text-muted fw-normal">(Opsional)</span></label>
             <select name="target_mitra" class="form-select form-select-sm">
               <option value="">-- Umum / Semua Mitra --</option>
@@ -835,7 +839,7 @@
               {% endfor %}
             </select>
           </div>
-          <div class="col-md-4">
+          <div class="col-md-3">
             <label class="form-label fw-semibold mb-1">Foto Bukti <span class="text-muted fw-normal">(Opsional)</span></label>
             <input type="file" name="photo" class="form-control form-control-sm" accept="image/*">
           </div>
@@ -848,7 +852,7 @@
             <textarea name="tindak_lanjut" class="form-control form-control-sm" rows="2" placeholder="Contoh: Mitra sudah diarahkan untuk menyelesaikan SubSLS yang tertunda..."></textarea>
           </div>
           <div class="col-12 d-flex justify-content-between align-items-center">
-            <span class="text-muted" style="font-size: 11px;"><i class="bi bi-clock me-1"></i>Tanggal &amp; jam tercatat otomatis sesuai waktu server saat ini.</span>
+            <span class="text-muted" style="font-size: 11px;"><i class="bi bi-calendar-event me-1"></i>Tanggal dapat dipilih sesuai hari pelaksanaan kegiatan (default: hari ini).</span>
             <button type="submit" class="btn btn-success btn-sm fw-semibold px-3">
               <i class="bi bi-save me-1"></i> Simpan Kegiatan Pengawasan
             </button>
@@ -919,7 +923,10 @@
                   <span class="badge bg-light text-dark border">Foto Lokal</span>
                 {% else %}-{% endif %}
               </td>
-              <td class="text-end">
+              <td class="text-end text-nowrap">
+                <button type="button" class="btn btn-sm btn-outline-primary me-1" title="Edit Kegiatan & Tanggal" onclick="openEditActivityModal({{ loop.index0 }})">
+                  <i class="bi bi-pencil"></i>
+                </button>
                 <form method="POST" action="/admin/activities/delete/{{ act.id }}" class="d-inline" onsubmit="return confirm('Hapus catatan kegiatan ini?')">
                   <button type="submit" class="btn btn-sm btn-outline-danger"><i class="bi bi-trash"></i></button>
                 </form>
@@ -930,6 +937,66 @@
             {% endfor %}
           </tbody>
         </table>
+      </div>
+    </div>
+
+    <script id="adminActivitiesJson" type="application/json">{{ aktivitas.activities | tojson }}</script>
+
+    <!-- MODAL EDIT KEGIATAN PENGAWASAN ADMIN -->
+    <div class="modal fade" id="editActivityModal" tabindex="-1" aria-hidden="true">
+      <div class="modal-dialog modal-lg">
+        <form method="POST" action="/admin/activities/save" enctype="multipart/form-data" class="modal-content">
+          <div class="modal-header py-2 bg-light">
+            <h6 class="modal-title fw-bold"><i class="bi bi-pencil-square text-primary me-1"></i> Edit Kegiatan Pengawasan</h6>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body row g-3 small">
+            <input type="hidden" name="activity_id" id="ea_id">
+            <div class="col-md-4">
+              <label class="form-label fw-semibold mb-1">Tanggal Kegiatan</label>
+              <input type="date" name="activity_date" id="ea_date" class="form-control form-control-sm" required>
+            </div>
+            <div class="col-md-4">
+              <label class="form-label fw-semibold mb-1">Jam</label>
+              <input type="text" name="activity_time" id="ea_time" class="form-control form-control-sm" placeholder="08:00:00">
+            </div>
+            <div class="col-md-4">
+              <label class="form-label fw-semibold mb-1">Kategori Pengawasan</label>
+              <select name="kategori" id="ea_kategori" class="form-select form-select-sm" required>
+                <option value="Supervisi Mitra">Supervisi Mitra</option>
+                <option value="Tindak Lanjut Kendala">Tindak Lanjut Kendala</option>
+                <option value="Verifikasi Progres">Verifikasi Progres</option>
+                <option value="Koordinasi">Koordinasi</option>
+                <option value="Lainnya">Lainnya</option>
+              </select>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label fw-semibold mb-1">Mitra / Wilayah Terkait</label>
+              <select name="target_mitra" id="ea_mitra" class="form-select form-select-sm">
+                <option value="">-- Umum / Semua Mitra --</option>
+                {% for mo in aktivitas.mitra_options %}
+                <option value="{{ mo.nama_petugas }} ({{ mo.kabupaten_kota }})">{{ mo.nama_petugas }} ({{ mo.kabupaten_kota }})</option>
+                {% endfor %}
+              </select>
+            </div>
+            <div class="col-md-6">
+              <label class="form-label fw-semibold mb-1">Ganti Foto Bukti <span class="text-muted fw-normal">(Opsional)</span></label>
+              <input type="file" name="photo" class="form-control form-control-sm" accept="image/*">
+            </div>
+            <div class="col-12">
+              <label class="form-label fw-semibold mb-1">Uraian Kegiatan Pengawasan</label>
+              <textarea name="uraian" id="ea_uraian" class="form-control form-control-sm" rows="3" required></textarea>
+            </div>
+            <div class="col-12">
+              <label class="form-label fw-semibold mb-1">Hasil / Tindak Lanjut</label>
+              <textarea name="tindak_lanjut" id="ea_tindak" class="form-control form-control-sm" rows="2"></textarea>
+            </div>
+          </div>
+          <div class="modal-footer py-2">
+            <button type="button" class="btn btn-light btn-sm" data-bs-dismiss="modal">Batal</button>
+            <button type="submit" class="btn btn-success btn-sm fw-semibold">Simpan Perubahan</button>
+          </div>
+        </form>
       </div>
     </div>
 
@@ -1747,6 +1814,34 @@ async function adminConfirmExcel(targetUserId, reportDate, category, confirmed) 
 
 const cellPreviewModalEl = document.getElementById('cellPreviewModal');
 const cellPreviewModal = cellPreviewModalEl ? new bootstrap.Modal(cellPreviewModalEl) : null;
+const editActivityModalEl = document.getElementById('editActivityModal');
+const editActivityModal = editActivityModalEl ? new bootstrap.Modal(editActivityModalEl) : null;
+let adminActivitiesData = [];
+try {
+  const aEl = document.getElementById('adminActivitiesJson');
+  if (aEl) adminActivitiesData = JSON.parse(aEl.textContent || '[]');
+} catch (_) {}
+
+function openEditActivityModal(idx) {
+  const a = adminActivitiesData[idx];
+  if (!a || !editActivityModal) return;
+  document.getElementById('ea_id').value = a.id;
+  document.getElementById('ea_date').value = a.activity_date || '';
+  document.getElementById('ea_time').value = a.activity_time || '';
+  document.getElementById('ea_kategori').value = a.kategori || 'Supervisi Mitra';
+  const mitraSel = document.getElementById('ea_mitra');
+  const mitraVal = a.target_mitra || '';
+  if (mitraVal && !Array.from(mitraSel.options).some(o => o.value === mitraVal)) {
+    const opt = document.createElement('option');
+    opt.value = mitraVal;
+    opt.textContent = mitraVal;
+    mitraSel.appendChild(opt);
+  }
+  mitraSel.value = mitraVal;
+  document.getElementById('ea_uraian').value = a.uraian || '';
+  document.getElementById('ea_tindak').value = a.tindak_lanjut || '';
+  editActivityModal.show();
+}
 const monitorDetailModalEl = document.getElementById('monitorDetailModal');
 const monitorDetailModal = monitorDetailModalEl ? new bootstrap.Modal(monitorDetailModalEl) : null;
 let monitorMatrixData = [];
@@ -1918,6 +2013,21 @@ async function generateForUser(userId, btn) {
     window.open(data.download_url, '_blank');
   }
 }
+
+// Auto-logout jika tidak ada aktivitas di browser selama batas idle (default 30 menit)
+(function initIdleLogout() {
+  const idleMs = {{ session_idle_minutes | default(30) }} * 60 * 1000;
+  let lastActivity = Date.now();
+  const markActive = () => { lastActivity = Date.now(); };
+  ['mousemove', 'mousedown', 'keydown', 'scroll', 'touchstart'].forEach(ev => {
+    window.addEventListener(ev, markActive, { passive: true });
+  });
+  setInterval(() => {
+    if (Date.now() - lastActivity >= idleMs) {
+      window.location.href = '/logout?reason=idle';
+    }
+  }, 15000);
+})();
 </script>
 </body>
 </html>
