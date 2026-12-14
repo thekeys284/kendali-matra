@@ -1003,6 +1003,7 @@ def dashboard(
         "user_sls_codes": extract_sls_codes(user.get("sls_dikerjakan")),
         "active_tab": tab,
         "target_date": target_date,
+        "target_date_label": format_tgl_indo(target_date),
         "today_date": today_iso,
         "today_date_label": format_tgl_indo(today_iso),
         "today_presensi": dict(today_row) if today_row else {},
@@ -1955,7 +1956,9 @@ def _generate_monitoring_pdf_a4(
 
             # Kehadiran text
             if c["has_presensi"]:
-                jam_part = f"<br/><font size='6.8' color='#495057'>Jam {xml_escape(c['presensi_jam'])}</font>" if c["presensi_jam"] else ""
+                raw_jam = str(c["presensi_jam"] or "").strip()
+                jam_txt = raw_jam if (" " in raw_jam or "-" in raw_jam) else (f"Jam {raw_jam}" if raw_jam else "")
+                jam_part = f"<br/><font size='6.5' color='#495057'>{xml_escape(jam_txt)}</font>" if jam_txt else ""
                 pres_color = "#157347" if c["presensi_status"].lower() == "hadir" else "#997404"
                 pres_html = f"<font color='{pres_color}'><b>{xml_escape(c['presensi_status'])}</b></font>{jam_part}"
             else:
@@ -3073,10 +3076,14 @@ def save_presensi(
     if not user:
         raise HTTPException(status_code=401, detail="Unauthorized")
 
-    # Absensi selalu menggunakan waktu server real-time hari H (mengabaikan tanggal pojok kanan atas)
+    # Lokasi simpan mengikuti tanggal pojok kanan atas (target_date),
+    # tetapi stempel waktu tercatat (presensi_jam) SELALU memakai tanggal & jam real-time hari ini.
     now_dt = datetime.now()
     today_str = now_dt.strftime("%Y-%m-%d")
-    jam_now = now_dt.strftime("%H:%M:%S")
+    target_date = (report_date or "").strip()
+    if not re.match(r"^\d{4}-\d{2}-\d{2}$", target_date):
+        target_date = today_str
+    presensi_stamp = now_dt.strftime("%d-%m-%Y %H:%M:%S")
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
     conn = get_db()
@@ -3088,14 +3095,14 @@ def save_presensi(
             presensi_jam=excluded.presensi_jam,
             presensi_catatan=excluded.presensi_catatan,
             updated_at=excluded.updated_at
-    """, (user["id"], today_str, presensi_status, jam_now, presensi_catatan, now_str))
+    """, (user["id"], target_date, presensi_status, presensi_stamp, presensi_catatan, now_str))
     conn.commit()
     conn.close()
     return JSONResponse({
         "status": "success",
-        "report_date": today_str,
-        "presensi_jam": jam_now,
-        "message": f"Presensi ({presensi_status}) hari ini {format_tgl_indo(today_str)} pukul {jam_now} tersimpan!"
+        "report_date": target_date,
+        "presensi_jam": presensi_stamp,
+        "message": f"Presensi ({presensi_status}) untuk tanggal {format_tgl_indo(target_date)} tersimpan! (Tercatat pada {presensi_stamp})"
     })
 
 
