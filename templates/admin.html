@@ -158,10 +158,15 @@
         <h4 class="fw-bold mb-0">Monitoring Kelengkapan Administrasi Petugas</h4>
         <span class="text-muted small">Perbandingan kelengkapan harian semua petugas (9 – 31 Desember 2026). Klik sel tanggal untuk melihat detail.</span>
       </div>
-      <a href="/admin/monitoring/export-excel?monitor_view={{ monitoring.monitor_view }}{% if monitoring.filter_kab %}&filter_kab={{ monitoring.filter_kab }}{% endif %}"
-         class="btn btn-success btn-sm fw-semibold">
-        <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Monitoring
-      </a>
+      <div class="d-flex flex-wrap gap-2">
+        <button type="button" class="btn btn-danger btn-sm fw-semibold" data-bs-toggle="modal" data-bs-target="#exportMonitorPdfModal">
+          <i class="bi bi-file-earmark-pdf me-1"></i> Export PDF (A4)
+        </button>
+        <a href="/admin/monitoring/export-excel?monitor_view={{ monitoring.monitor_view }}{% if monitoring.filter_kab %}&filter_kab={{ monitoring.filter_kab }}{% endif %}"
+           class="btn btn-success btn-sm fw-semibold">
+          <i class="bi bi-file-earmark-excel me-1"></i> Export Excel Monitoring
+        </a>
+      </div>
     </div>
 
     <!-- KPI CARDS RINGKASAN -->
@@ -356,6 +361,98 @@
 
     <script id="monitorDataJson" type="application/json">{{ monitoring.matrix | tojson }}</script>
 
+    <!-- MODAL EXPORT PDF A4 MONITORING PETUGAS -->
+    <div class="modal fade" id="exportMonitorPdfModal" tabindex="-1" aria-hidden="true">
+      <div class="modal-dialog">
+        <form method="GET" action="/admin/monitoring/export-pdf" class="modal-content">
+          <div class="modal-header bg-light py-2">
+            <h6 class="modal-title fw-bold mb-0">
+              <i class="bi bi-file-earmark-pdf text-danger me-1"></i> Cetak Rekap PDF Monitoring (A4)
+            </h6>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body">
+            <p class="small text-muted mb-3">
+              Rekapan PDF format <strong>A4</strong> yang merangkum status <strong>Kehadiran (Presensi)</strong>, <strong>Foto Dokumentasi</strong>, dan <strong>Upload File Matching</strong> seluruh petugas.
+            </p>
+            <div class="mb-3">
+              <label class="form-label small fw-semibold">Jenis Laporan</label>
+              <div class="d-flex flex-column gap-2">
+                <label class="border rounded p-2 d-flex align-items-start gap-2 cursor-pointer">
+                  <input type="radio" name="scope" value="harian" class="form-check-input mt-1" checked onchange="toggleMonitorPdfScope()">
+                  <span class="small">
+                    <strong>Rekap Harian (1 Tanggal)</strong><br>
+                    <span class="text-muted">Menampilkan status Hadir + jam, Ada Dokumentasi, &amp; rincian Upload File (U/K/I) per petugas pada 1 tanggal.</span>
+                  </span>
+                </label>
+                <label class="border rounded p-2 d-flex align-items-start gap-2 cursor-pointer">
+                  <input type="radio" name="scope" value="periode" class="form-check-input mt-1" onchange="toggleMonitorPdfScope()">
+                  <span class="small">
+                    <strong>Rekap Periode (Rentang Tanggal)</strong><br>
+                    <span class="text-muted">Menampilkan akumulasi kehadiran, dokumentasi, &amp; upload file per petugas serta ringkasan per tanggal.</span>
+                  </span>
+                </label>
+              </div>
+            </div>
+
+            <div id="pdfScopeHarianBox" class="mb-3">
+              <label class="form-label small fw-semibold">Pilih Tanggal</label>
+              <input type="date" name="target_date" id="pdfTargetDate" class="form-control form-control-sm"
+                     min="2026-12-09" max="2026-12-31"
+                     value="{% if monitoring.summary.today_iso >= '2026-12-09' and monitoring.summary.today_iso <= '2026-12-31' %}{{ monitoring.summary.today_iso }}{% else %}2026-12-09{% endif %}">
+            </div>
+
+            <div id="pdfScopePeriodeBox" class="row g-2 mb-3 d-none">
+              <div class="col-6">
+                <label class="form-label small fw-semibold">Tanggal Mulai</label>
+                <input type="date" name="start_date" id="pdfStartDate" class="form-control form-control-sm"
+                       min="2026-12-09" max="2026-12-31" value="2026-12-09">
+              </div>
+              <div class="col-6">
+                <label class="form-label small fw-semibold">Tanggal Selesai</label>
+                <input type="date" name="end_date" id="pdfEndDate" class="form-control form-control-sm"
+                       min="2026-12-09" max="2026-12-31"
+                       value="{% if monitoring.summary.today_iso >= '2026-12-09' and monitoring.summary.today_iso <= '2026-12-31' %}{{ monitoring.summary.today_iso }}{% else %}2026-12-31{% endif %}">
+              </div>
+              <div class="col-12 d-flex gap-2 mt-1">
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" style="font-size:.75rem;"
+                        onclick="document.getElementById('pdfStartDate').value='2026-12-09'; document.getElementById('pdfEndDate').value='{{ monitoring.summary.today_iso if (monitoring.summary.today_iso >= '2026-12-09' and monitoring.summary.today_iso <= '2026-12-31') else '2026-12-31' }}';">
+                  9 Des – Hari Ini
+                </button>
+                <button type="button" class="btn btn-outline-secondary btn-sm py-0" style="font-size:.75rem;"
+                        onclick="document.getElementById('pdfStartDate').value='2026-12-09'; document.getElementById('pdfEndDate').value='2026-12-31';">
+                  Penuh (9 – 31 Des)
+                </button>
+              </div>
+            </div>
+
+            <div class="mb-1">
+              <label class="form-label small fw-semibold">Filter Kabupaten/Kota</label>
+              <select name="filter_kab" class="form-select form-select-sm">
+                <option value="">-- Semua Kabupaten/Kota --</option>
+                {% for kab in monitoring.kab_list %}
+                <option value="{{ kab }}" {% if monitoring.filter_kab == kab %}selected{% endif %}>{{ kab }}</option>
+                {% endfor %}
+              </select>
+            </div>
+          </div>
+          <div class="modal-footer py-2">
+            <button type="button" class="btn btn-sm btn-secondary" data-bs-dismiss="modal">Batal</button>
+            <button type="submit" class="btn btn-sm btn-danger fw-semibold">
+              <i class="bi bi-download me-1"></i> Unduh PDF (A4)
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+    <script>
+      function toggleMonitorPdfScope() {
+        const isPeriode = document.querySelector('#exportMonitorPdfModal input[name="scope"]:checked')?.value === 'periode';
+        document.getElementById('pdfScopeHarianBox').classList.toggle('d-none', isPeriode);
+        document.getElementById('pdfScopePeriodeBox').classList.toggle('d-none', !isPeriode);
+      }
+    </script>
+
     <!-- MODAL DETAIL KELENGKAPAN PETUGAS PER TANGGAL -->
     <div class="modal fade" id="monitorDetailModal" tabindex="-1" aria-hidden="true">
       <div class="modal-dialog">
@@ -418,10 +515,13 @@
             </div>
             <div class="d-flex align-items-baseline justify-content-between mt-1">
               <h3 class="fw-bold mb-0">{{ p.pct_selesai }}%</h3>
-              <span class="small text-muted">{{ p.selesai }} / {{ p.target }} muatan</span>
+              <span class="small text-muted"><strong>{{ p.selesai | ribuan }}</strong> / {{ p.target | ribuan }} records</span>
             </div>
             <div class="progress mt-2" style="height: 7px;">
               <div class="progress-bar {{ bar_cls }}" style="width: {{ p.pct_selesai }}%;"></div>
+            </div>
+            <div class="text-muted mt-1" style="font-size: 11px;">
+              Target: <strong>{{ p.target | ribuan }}</strong> • Selesai: <strong class="text-success">{{ p.selesai | ribuan }}</strong>{% if p.belum > 0 %} • Belum: <strong class="text-danger">{{ p.belum | ribuan }}</strong>{% endif %} records
             </div>
           </div>
         </div>
@@ -440,10 +540,10 @@
           <thead class="table-light text-center">
             <tr>
               <th>Tanggal</th>
-              <th>Usaha (Selesai / Target)</th>
-              <th>Individu (Selesai / Target)</th>
-              <th>Keluarga (Selesai / Target)</th>
-              <th>Total % Selesai</th>
+              <th>Usaha (Selesai / Target Records)</th>
+              <th>Individu (Selesai / Target Records)</th>
+              <th>Keluarga (Selesai / Target Records)</th>
+              <th>Total Selesai (Records)</th>
             </tr>
           </thead>
           <tbody>
@@ -454,7 +554,7 @@
                 {% if tr.usaha.has_data %}
                   <div class="d-flex justify-content-between">
                     <strong>{{ tr.usaha.pct_selesai }}%</strong>
-                    <span class="text-muted">{{ tr.usaha.selesai }} / {{ tr.usaha.target }}</span>
+                    <span class="text-muted">{{ tr.usaha.selesai | ribuan }} / {{ tr.usaha.target | ribuan }} rec</span>
                   </div>
                   <div class="progress" style="height: 5px;"><div class="progress-bar bg-success" style="width: {{ tr.usaha.pct_selesai }}%;"></div></div>
                 {% else %}<span class="text-muted">-</span>{% endif %}
@@ -463,7 +563,7 @@
                 {% if tr.individu.has_data %}
                   <div class="d-flex justify-content-between">
                     <strong>{{ tr.individu.pct_selesai }}%</strong>
-                    <span class="text-muted">{{ tr.individu.selesai }} / {{ tr.individu.target }}</span>
+                    <span class="text-muted">{{ tr.individu.selesai | ribuan }} / {{ tr.individu.target | ribuan }} rec</span>
                   </div>
                   <div class="progress" style="height: 5px;"><div class="progress-bar bg-primary" style="width: {{ tr.individu.pct_selesai }}%;"></div></div>
                 {% else %}<span class="text-muted">-</span>{% endif %}
@@ -472,12 +572,15 @@
                 {% if tr.keluarga.has_data %}
                   <div class="d-flex justify-content-between">
                     <strong>{{ tr.keluarga.pct_selesai }}%</strong>
-                    <span class="text-muted">{{ tr.keluarga.selesai }} / {{ tr.keluarga.target }}</span>
+                    <span class="text-muted">{{ tr.keluarga.selesai | ribuan }} / {{ tr.keluarga.target | ribuan }} rec</span>
                   </div>
                   <div class="progress" style="height: 5px;"><div class="progress-bar bg-warning" style="width: {{ tr.keluarga.pct_selesai }}%;"></div></div>
                 {% else %}<span class="text-muted">-</span>{% endif %}
               </td>
-              <td class="text-center fw-bold text-success">{{ tr.pct_total }}%</td>
+              <td class="text-center">
+                <div class="fw-bold text-success">{{ tr.pct_total }}%</div>
+                <div class="text-muted" style="font-size: 11px;">{{ tr.total_selesai | ribuan }} / {{ tr.total_target | ribuan }} rec</div>
+              </td>
             </tr>
             {% else %}
             <tr><td colspan="5" class="text-center text-muted py-3">Mitra ini belum mengupload data progress clerical.</td></tr>
@@ -636,6 +739,10 @@
               <h3 class="fw-bold text-dark mb-0">{{ progress_harian.summary.mitra_aktif }} / {{ progress_harian.summary.total_mitra }}</h3>
               <span class="badge bg-success-subtle text-success">Total {{ progress_harian.summary.overall_pct }}%</span>
             </div>
+            <div class="text-muted mt-2" style="font-size: 11px;">
+              Records: <strong>{{ progress_harian.summary.grand_selesai | ribuan }}</strong> / {{ progress_harian.summary.grand_target | ribuan }}
+              {% if progress_harian.summary.grand_belum > 0 %}<span class="text-danger">(Belum: {{ progress_harian.summary.grand_belum | ribuan }})</span>{% endif %}
+            </div>
           </div>
         </div>
       </div>
@@ -645,9 +752,12 @@
             <div class="text-muted small fw-semibold">Total Progres Usaha</div>
             <div class="d-flex align-items-baseline justify-content-between mt-1">
               <h3 class="fw-bold text-success mb-0">{{ progress_harian.summary.usaha_pct }}%</h3>
-              <span class="small text-muted">{{ progress_harian.summary.usaha_selesai }} / {{ progress_harian.summary.usaha_target }}</span>
+              <span class="small text-muted"><strong>{{ progress_harian.summary.usaha_selesai | ribuan }}</strong> / {{ progress_harian.summary.usaha_target | ribuan }} rec</span>
             </div>
             <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-success" style="width: {{ progress_harian.summary.usaha_pct }}%;"></div></div>
+            <div class="text-muted mt-1" style="font-size: 10.5px;">
+              Target: {{ progress_harian.summary.usaha_target | ribuan }} • Selesai: {{ progress_harian.summary.usaha_selesai | ribuan }}{% if progress_harian.summary.usaha_belum > 0 %} • <span class="text-danger">Belum: {{ progress_harian.summary.usaha_belum | ribuan }}</span>{% endif %}
+            </div>
           </div>
         </div>
       </div>
@@ -657,9 +767,12 @@
             <div class="text-muted small fw-semibold">Total Progres Individu</div>
             <div class="d-flex align-items-baseline justify-content-between mt-1">
               <h3 class="fw-bold text-primary mb-0">{{ progress_harian.summary.individu_pct }}%</h3>
-              <span class="small text-muted">{{ progress_harian.summary.individu_selesai }} / {{ progress_harian.summary.individu_target }}</span>
+              <span class="small text-muted"><strong>{{ progress_harian.summary.individu_selesai | ribuan }}</strong> / {{ progress_harian.summary.individu_target | ribuan }} rec</span>
             </div>
             <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-primary" style="width: {{ progress_harian.summary.individu_pct }}%;"></div></div>
+            <div class="text-muted mt-1" style="font-size: 10.5px;">
+              Target: {{ progress_harian.summary.individu_target | ribuan }} • Selesai: {{ progress_harian.summary.individu_selesai | ribuan }}{% if progress_harian.summary.individu_belum > 0 %} • <span class="text-danger">Belum: {{ progress_harian.summary.individu_belum | ribuan }}</span>{% endif %}
+            </div>
           </div>
         </div>
       </div>
@@ -669,9 +782,12 @@
             <div class="text-muted small fw-semibold">Total Progres Keluarga</div>
             <div class="d-flex align-items-baseline justify-content-between mt-1">
               <h3 class="fw-bold text-warning mb-0">{{ progress_harian.summary.keluarga_pct }}%</h3>
-              <span class="small text-muted">{{ progress_harian.summary.keluarga_selesai }} / {{ progress_harian.summary.keluarga_target }}</span>
+              <span class="small text-muted"><strong>{{ progress_harian.summary.keluarga_selesai | ribuan }}</strong> / {{ progress_harian.summary.keluarga_target | ribuan }} rec</span>
             </div>
             <div class="progress mt-2" style="height: 6px;"><div class="progress-bar bg-warning" style="width: {{ progress_harian.summary.keluarga_pct }}%;"></div></div>
+            <div class="text-muted mt-1" style="font-size: 10.5px;">
+              Target: {{ progress_harian.summary.keluarga_target | ribuan }} • Selesai: {{ progress_harian.summary.keluarga_selesai | ribuan }}{% if progress_harian.summary.keluarga_belum > 0 %} • <span class="text-danger">Belum: {{ progress_harian.summary.keluarga_belum | ribuan }}</span>{% endif %}
+            </div>
           </div>
         </div>
       </div>
@@ -707,10 +823,10 @@
             <tr>
               <th style="width: 40px;">No</th>
               <th>Nama Mitra</th>
-              <th style="min-width: 175px;">Target & % Usaha</th>
-              <th style="min-width: 175px;">Target & % Individu</th>
-              <th style="min-width: 175px;">Target & % Keluarga</th>
-              <th style="min-width: 120px;" class="text-center">% Selesai Total</th>
+              <th style="min-width: 195px;">Usaha (Records &amp; SubSLS)</th>
+              <th style="min-width: 195px;">Individu (Records &amp; SubSLS)</th>
+              <th style="min-width: 195px;">Keluarga (Records &amp; SubSLS)</th>
+              <th style="min-width: 155px;" class="text-center">Total (Records)</th>
               <th class="text-end">Aksi</th>
             </tr>
           </thead>
@@ -732,10 +848,13 @@
                 {% if p.has_data %}
                   <div class="d-flex justify-content-between align-items-baseline">
                     <span class="fw-bold">{{ p.pct_selesai }}%</span>
-                    <span class="text-muted" style="font-size: 11px;">{{ p.selesai }} / {{ p.target }}</span>
+                    <span class="text-dark fw-semibold" style="font-size: 11px;">{{ p.selesai | ribuan }} / {{ p.target | ribuan }} records</span>
                   </div>
                   <div class="progress my-1" style="height: 6px;">
                     <div class="progress-bar {{ bar_cls }}" style="width: {{ p.pct_selesai }}%;"></div>
+                  </div>
+                  <div class="text-muted" style="font-size: 10.5px;">
+                    Target: <strong>{{ p.target | ribuan }}</strong> • Selesai: <strong class="text-success">{{ p.selesai | ribuan }}</strong>{% if p.belum > 0 %} • <span class="text-danger fw-semibold">Belum: {{ p.belum | ribuan }}</span>{% endif %}
                   </div>
                   <div class="text-muted" style="font-size: 10.5px;">SubSLS: {{ p.selesai_subsls }}/{{ p.target_subsls }} ({{ p.pct_subsls }}%)</div>
                 {% else %}
@@ -748,7 +867,13 @@
                   <span class="badge {% if m.pct_total >= 100 %}bg-success{% elif m.pct_total >= 50 %}bg-primary{% elif m.pct_total > 0 %}bg-warning text-dark{% else %}bg-secondary{% endif %} fs-6">
                     {{ m.pct_total }}%
                   </span>
-                  <div class="text-muted mt-1" style="font-size: 10.5px;">{{ m.days_reported }} hari</div>
+                  <div class="fw-semibold text-dark mt-1" style="font-size: 11px;">
+                    {{ m.total_selesai | ribuan }} / {{ m.total_target | ribuan }} records
+                  </div>
+                  <div class="text-muted" style="font-size: 10px;">
+                    Target: {{ m.total_target | ribuan }} • Selesai: {{ m.total_selesai | ribuan }}{% if m.total_belum > 0 %}<br><span class="text-danger fw-semibold">Belum: {{ m.total_belum | ribuan }} records</span>{% endif %}
+                  </div>
+                  <div class="text-muted" style="font-size: 10px;">{{ m.days_reported }} hari lapor</div>
                 {% else %}
                   <span class="badge bg-light text-muted border">0%</span>
                 {% endif %}

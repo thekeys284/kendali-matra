@@ -34,6 +34,7 @@ from fastapi.templating import Jinja2Templates
 
 app = FastAPI(title="Kendali Mitra — Matching PES SE2026")
 templates = Jinja2Templates(directory="templates")
+templates.env.filters["ribuan"] = lambda v: f"{int(v or 0):,}".replace(",", ".")
 
 DATA_DIR = os.getenv("DATA_DIR", ".")
 UPLOAD_DIR = os.getenv("UPLOAD_DIR", os.path.join(DATA_DIR, "uploads"))
@@ -1369,6 +1370,7 @@ def build_admin_progress_harian(filter_kab: str = ""):
             "keluarga": p_keluarga,
             "total_target": tot_target,
             "total_selesai": tot_selesai,
+            "total_belum": max(0, tot_target - tot_selesai),
             "pct_total": pct_total,
         })
 
@@ -1381,13 +1383,19 @@ def build_admin_progress_harian(filter_kab: str = ""):
         "mitra_aktif": totals["mitra_aktif"],
         "usaha_target": totals["usaha_target"],
         "usaha_selesai": totals["usaha_selesai"],
+        "usaha_belum": max(0, totals["usaha_target"] - totals["usaha_selesai"]),
         "usaha_pct": pct_calc(totals["usaha_selesai"], totals["usaha_target"]),
         "individu_target": totals["individu_target"],
         "individu_selesai": totals["individu_selesai"],
+        "individu_belum": max(0, totals["individu_target"] - totals["individu_selesai"]),
         "individu_pct": pct_calc(totals["individu_selesai"], totals["individu_target"]),
         "keluarga_target": totals["keluarga_target"],
         "keluarga_selesai": totals["keluarga_selesai"],
+        "keluarga_belum": max(0, totals["keluarga_target"] - totals["keluarga_selesai"]),
         "keluarga_pct": pct_calc(totals["keluarga_selesai"], totals["keluarga_target"]),
+        "grand_target": grand_target,
+        "grand_selesai": grand_selesai,
+        "grand_belum": max(0, grand_target - grand_selesai),
         "overall_pct": pct_calc(grand_selesai, grand_target),
     }
 
@@ -1425,6 +1433,7 @@ def build_mitra_daily_trend(user_id: int) -> list[dict]:
             "keluarga": k_prog,
             "total_target": t_tot,
             "total_selesai": s_tot,
+            "total_belum": max(0, t_tot - s_tot),
             "pct_total": round(s_tot / t_tot * 100, 1) if t_tot else 0.0,
         })
     return trend
@@ -1665,18 +1674,24 @@ def admin_export_progress_harian_excel(
             "Kabupaten/Kota": m["kabupaten_kota"],
             "Jumlah SLS": m["sls_count"],
             "Update Terakhir": m["latest_date_label"],
-            "Target Usaha": m["usaha"]["target"],
-            "Selesai Usaha": m["usaha"]["selesai"],
+            "Target Usaha (Record)": m["usaha"]["target"],
+            "Selesai Usaha (Record)": m["usaha"]["selesai"],
+            "Belum Usaha (Record)": m["usaha"]["belum"],
             "% Selesai Usaha": f"{m['usaha']['pct_selesai']}%",
             "SubSLS Usaha": f"{m['usaha']['selesai_subsls']}/{m['usaha']['target_subsls']} ({m['usaha']['pct_subsls']}%)",
-            "Target Individu": m["individu"]["target"],
-            "Selesai Individu": m["individu"]["selesai"],
+            "Target Individu (Record)": m["individu"]["target"],
+            "Selesai Individu (Record)": m["individu"]["selesai"],
+            "Belum Individu (Record)": m["individu"]["belum"],
             "% Selesai Individu": f"{m['individu']['pct_selesai']}%",
             "SubSLS Individu": f"{m['individu']['selesai_subsls']}/{m['individu']['target_subsls']} ({m['individu']['pct_subsls']}%)",
-            "Target Keluarga": m["keluarga"]["target"],
-            "Selesai Keluarga": m["keluarga"]["selesai"],
+            "Target Keluarga (Record)": m["keluarga"]["target"],
+            "Selesai Keluarga (Record)": m["keluarga"]["selesai"],
+            "Belum Keluarga (Record)": m["keluarga"]["belum"],
             "% Selesai Keluarga": f"{m['keluarga']['pct_selesai']}%",
             "SubSLS Keluarga": f"{m['keluarga']['selesai_subsls']}/{m['keluarga']['target_subsls']} ({m['keluarga']['pct_subsls']}%)",
+            "Total Target (Record)": m["total_target"],
+            "Total Selesai (Record)": m["total_selesai"],
+            "Total Belum (Record)": m["total_belum"],
             "% Selesai Total": f"{m['pct_total']}%",
         })
 
@@ -1754,6 +1769,543 @@ def admin_export_monitoring_excel(
         content=buf.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f'attachment; filename="Monitoring_Administrasi_Petugas_{stamp}.xlsx"'},
+    )
+
+
+def _generate_monitoring_pdf_a4(
+    monitoring: dict,
+    admin_user: dict,
+    scope: str = "harian",
+    target_date: str = "",
+    start_date: str = "2026-12-09",
+    end_date: str = "2026-12-31",
+) -> bytes:
+    from xml.sax.saxutils import escape as xml_escape
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.units import mm
+    from reportlab.lib.enums import TA_LEFT, TA_CENTER, TA_RIGHT
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, HRFlowable, KeepTogether
+    from reportlab.pdfgen import canvas as rl_canvas
+
+    class _NumberedA4Canvas(rl_canvas.Canvas):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._saved_page_states = []
+
+        def showPage(self):
+            self._saved_page_states.append(dict(self.__dict__))
+            self._startPage()
+
+        def save(self):
+            total_pages = len(self._saved_page_states)
+            for state in self._saved_page_states:
+                self.__dict__.update(state)
+                self._draw_footer(total_pages)
+                super().showPage()
+            super().save()
+
+        def _draw_footer(self, total_pages: int):
+            self.saveState()
+            self.setStrokeColor(colors.HexColor("#dee2e6"))
+            self.setLineWidth(0.5)
+            self.line(14 * mm, 12.5 * mm, (A4[0] - 14 * mm), 12.5 * mm)
+            self.setFont("Helvetica", 7.5)
+            self.setFillColor(colors.HexColor("#6c757d"))
+            self.drawString(14 * mm, 8.5 * mm, "Kendali Mitra - Matching PES SE2026 | Rekap Monitoring Kelengkapan Administrasi Petugas (A4)")
+            self.drawRightString(A4[0] - 14 * mm, 8.5 * mm, f"Halaman {self._pageNumber} dari {total_pages}")
+            self.restoreState()
+
+    buf = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=14 * mm,
+        rightMargin=14 * mm,
+        topMargin=13 * mm,
+        bottomMargin=17 * mm,
+        title="Rekap Monitoring Kelengkapan Administrasi Petugas",
+        author=admin_user.get("nama_petugas") or "Administrator",
+    )
+
+    styles = getSampleStyleSheet()
+    st_title = ParagraphStyle(
+        "TitleA4", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=12.5, leading=15,
+        alignment=TA_CENTER, textColor=colors.HexColor("#14532d"), spaceAfter=2,
+    )
+    st_subtitle = ParagraphStyle(
+        "SubA4", parent=styles["Normal"], fontName="Helvetica", fontSize=9, leading=12,
+        alignment=TA_CENTER, textColor=colors.HexColor("#495057"), spaceAfter=4,
+    )
+    st_meta = ParagraphStyle(
+        "MetaA4", parent=styles["Normal"], fontName="Helvetica", fontSize=8, leading=11,
+        textColor=colors.HexColor("#212529"),
+    )
+    st_meta_r = ParagraphStyle(
+        "MetaA4R", parent=st_meta, alignment=TA_RIGHT,
+    )
+    st_sec = ParagraphStyle(
+        "SecA4", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=9.5, leading=12,
+        textColor=colors.HexColor("#14532d"), spaceBefore=6, spaceAfter=4,
+    )
+    st_th = ParagraphStyle(
+        "ThA4", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=7.8, leading=9.5,
+        alignment=TA_CENTER, textColor=colors.white,
+    )
+    st_cell = ParagraphStyle(
+        "CellA4", parent=styles["Normal"], fontName="Helvetica", fontSize=7.8, leading=9.8,
+        textColor=colors.HexColor("#212529"),
+    )
+    st_cell_c = ParagraphStyle("CellA4C", parent=st_cell, alignment=TA_CENTER)
+    st_cell_b = ParagraphStyle("CellA4B", parent=st_cell, fontName="Helvetica-Bold")
+    st_cell_bc = ParagraphStyle("CellA4BC", parent=st_cell_c, fontName="Helvetica-Bold")
+    st_kpi_lbl = ParagraphStyle(
+        "KpiLbl", parent=styles["Normal"], fontName="Helvetica", fontSize=7.4, leading=12.5,
+        alignment=TA_CENTER, textColor=colors.HexColor("#6c757d"),
+    )
+    st_kpi_val = ParagraphStyle(
+        "KpiVal", parent=styles["Normal"], fontName="Helvetica-Bold", fontSize=11.5, leading=14,
+        alignment=TA_CENTER, textColor=colors.HexColor("#14532d"),
+    )
+    st_note = ParagraphStyle(
+        "NoteA4", parent=styles["Normal"], fontName="Helvetica", fontSize=7.5, leading=10,
+        textColor=colors.HexColor("#495057"),
+    )
+
+    now_dt = datetime.now()
+    printed_label = f"{format_tgl_indo(now_dt.strftime('%Y-%m-%d'))}, {now_dt.strftime('%H:%M')} WIB"
+    wilayah_label = monitoring.get("filter_kab") or "Semua Kabupaten/Kota"
+    admin_name = admin_user.get("nama_petugas") or admin_user.get("email") or "Administrator"
+
+    all_dates = monitoring["dates"]
+    date_map = {d["iso_date"]: d for d in all_dates}
+    matrix = monitoring["matrix"]
+    n_petugas = len(matrix)
+
+    clean_scope = "periode" if scope == "periode" else "harian"
+    if clean_scope == "harian":
+        if target_date not in date_map:
+            today_iso = date.today().isoformat()
+            target_date = today_iso if today_iso in date_map else all_dates[0]["iso_date"]
+        d_info = date_map[target_date]
+        period_text = d_info["full_label"]
+        subtitle_text = "Kegiatan Matching PES SE2026 - Laporan Harian Kelengkapan Administrasi (Format A4)"
+    else:
+        s_iso = start_date if start_date in date_map else all_dates[0]["iso_date"]
+        e_iso = end_date if end_date in date_map else all_dates[-1]["iso_date"]
+        if s_iso > e_iso:
+            s_iso, e_iso = e_iso, s_iso
+        selected_dates = [d for d in all_dates if s_iso <= d["iso_date"] <= e_iso]
+        if not selected_dates:
+            selected_dates = all_dates
+        period_text = f"{format_tgl_indo(selected_dates[0]['iso_date'])} s.d. {format_tgl_indo(selected_dates[-1]['iso_date'])} ({len(selected_dates)} hari)"
+        subtitle_text = "Kegiatan Matching PES SE2026 - Laporan Rekapitulasi Periode (Format A4)"
+
+    story = []
+    story.append(Paragraph("REKAPITULASI MONITORING KELENGKAPAN ADMINISTRASI PETUGAS", st_title))
+    story.append(Paragraph(subtitle_text, st_subtitle))
+    story.append(HRFlowable(width="100%", thickness=1.5, color=colors.HexColor("#198754"), spaceBefore=2, spaceAfter=6))
+
+    meta_tbl = Table(
+        [[
+            Paragraph(f"<b>Periode / Tanggal:</b> {xml_escape(period_text)}<br/><b>Wilayah:</b> {xml_escape(wilayah_label)}", st_meta),
+            Paragraph(f"<b>Tanggal Cetak:</b> {xml_escape(printed_label)}<br/><b>Dicetak oleh:</b> {xml_escape(admin_name)}", st_meta_r),
+        ]],
+        colWidths=[102 * mm, 80 * mm],
+    )
+    meta_tbl.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("LEFTPADDING", (0, 0), (-1, -1), 0),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 0),
+        ("TOPPADDING", (0, 0), (-1, -1), 0),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+    ]))
+    story.append(meta_tbl)
+    story.append(Spacer(1, 3 * mm))
+
+    GREEN_BG = colors.HexColor("#e8f5e9")
+    YELLOW_BG = colors.HexColor("#fff8e1")
+    RED_BG = colors.HexColor("#ffebee")
+    HEADER_BG = colors.HexColor("#198754")
+    ALT_BG = colors.HexColor("#f8f9fa")
+    BORDER_C = colors.HexColor("#cbd5e1")
+
+    if clean_scope == "harian":
+        date_idx = next(i for i, d in enumerate(all_dates) if d["iso_date"] == target_date)
+        tot_hadir = 0
+        tot_foto = 0
+        tot_file3 = 0
+        tot_file_any = 0
+        tot_lengkap = 0
+        rows_data = []
+
+        for idx, row in enumerate(matrix, start=1):
+            c = row["cells"][date_idx]
+            if c["has_presensi"]:
+                tot_hadir += 1
+            if c["has_foto"]:
+                tot_foto += 1
+            if c["file_count"] == 3:
+                tot_file3 += 1
+            if c["file_count"] > 0:
+                tot_file_any += 1
+            if c["score"] == 5:
+                tot_lengkap += 1
+
+            # Kehadiran text
+            if c["has_presensi"]:
+                jam_part = f"<br/><font size='6.8' color='#495057'>Jam {xml_escape(c['presensi_jam'])}</font>" if c["presensi_jam"] else ""
+                pres_color = "#157347" if c["presensi_status"].lower() == "hadir" else "#997404"
+                pres_html = f"<font color='{pres_color}'><b>{xml_escape(c['presensi_status'])}</b></font>{jam_part}"
+            else:
+                pres_html = "<font color='#b02a37'><b>Belum</b></font>"
+
+            # Dokumentasi text
+            if c["has_foto"]:
+                foto_html = "<font color='#157347'><b>Ada</b></font>"
+            else:
+                foto_html = "<font color='#b02a37'><b>Belum</b></font>"
+
+            # Upload File Matching text
+            u_lbl = "U:Ada" if c["has_usaha"] else "U:-"
+            k_lbl = "K:Ada" if c["has_keluarga"] else "K:-"
+            i_lbl = "I:Ada" if c["has_individu"] else "I:-"
+            if c["file_count"] == 3:
+                file_html = f"<font color='#157347'><b>Lengkap (3/3)</b></font><br/><font size='6.8' color='#495057'>{u_lbl} | {k_lbl} | {i_lbl}</font>"
+            elif c["file_count"] > 0:
+                file_html = f"<font color='#997404'><b>Sebagian ({c['file_count']}/3)</b></font><br/><font size='6.8' color='#495057'>{u_lbl} | {k_lbl} | {i_lbl}</font>"
+            else:
+                file_html = "<font color='#b02a37'><b>Belum (0/3)</b></font>"
+
+            # Status
+            if c["score"] == 5:
+                stat_html = "<font color='#157347'><b>LENGKAP</b></font>"
+                stat_bg = GREEN_BG
+            elif c["score"] > 0:
+                stat_html = f"<font color='#997404'><b>SEBAGIAN</b></font><br/><font size='6.8' color='#6c757d'>({c['score']}/5)</font>"
+                stat_bg = YELLOW_BG
+            else:
+                stat_html = "<font color='#b02a37'><b>BELUM</b></font>"
+                stat_bg = RED_BG
+
+            nama_html = f"<b>{xml_escape(row['nama_petugas'])}</b><br/><font size='6.8' color='#6c757d'>{xml_escape(row['kabupaten_kota'])} ({row['sls_count']} SLS)</font>"
+            rows_data.append((
+                [
+                    Paragraph(str(idx), st_cell_c),
+                    Paragraph(nama_html, st_cell),
+                    Paragraph(pres_html, st_cell_c),
+                    Paragraph(foto_html, st_cell_c),
+                    Paragraph(file_html, st_cell_c),
+                    Paragraph(stat_html, st_cell_c),
+                ],
+                stat_bg,
+            ))
+
+        pct_h = round(tot_hadir / n_petugas * 100, 1) if n_petugas else 0.0
+        pct_d = round(tot_foto / n_petugas * 100, 1) if n_petugas else 0.0
+        pct_f = round(tot_file3 / n_petugas * 100, 1) if n_petugas else 0.0
+        pct_l = round(tot_lengkap / n_petugas * 100, 1) if n_petugas else 0.0
+
+        kpi_tbl = Table(
+            [[
+                Paragraph(f"Total Petugas<br/><font size='11' color='#212529'><b>{n_petugas} Orang</b></font><br/><font size='6.8' color='#157347'>Lengkap 5/5: {tot_lengkap} ({pct_l}%)</font>", st_kpi_lbl),
+                Paragraph(f"Kehadiran (Presensi)<br/><font size='11' color='#157347'><b>{tot_hadir}/{n_petugas}</b></font><br/><font size='7' color='#495057'>{pct_h}%</font>", st_kpi_lbl),
+                Paragraph(f"Ada Dokumentasi<br/><font size='11' color='#0d6efd'><b>{tot_foto}/{n_petugas}</b></font><br/><font size='7' color='#495057'>{pct_d}%</font>", st_kpi_lbl),
+                Paragraph(f"Upload File (3/3)<br/><font size='11' color='#b45309'><b>{tot_file3}/{n_petugas}</b></font><br/><font size='7' color='#495057'>{pct_f}% (min 1 file: {tot_file_any})</font>", st_kpi_lbl),
+            ]],
+            colWidths=[45.5 * mm] * 4,
+        )
+        kpi_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f8fafc")),
+            ("BOX", (0, 0), (0, 0), 0.6, BORDER_C),
+            ("BOX", (1, 0), (1, 0), 0.6, BORDER_C),
+            ("BOX", (2, 0), (2, 0), 0.6, BORDER_C),
+            ("BOX", (3, 0), (3, 0), 0.6, BORDER_C),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        story.append(kpi_tbl)
+        story.append(Spacer(1, 4 * mm))
+        story.append(Paragraph(f"Daftar Kelengkapan Administrasi Petugas - {xml_escape(period_text)}", st_sec))
+
+        table_rows = [[
+            Paragraph("No", st_th),
+            Paragraph("Nama Petugas & Wilayah", st_th),
+            Paragraph("Kehadiran<br/>(Presensi)", st_th),
+            Paragraph("Dokumentasi<br/>Foto", st_th),
+            Paragraph("Upload File Matching<br/>(U: Usaha, K: Kel, I: Ind)", st_th),
+            Paragraph("Status<br/>Kelengkapan", st_th),
+        ]]
+        t_styles = [
+            ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+            ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+            ("GRID", (0, 0), (-1, -1), 0.45, BORDER_C),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 4),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
+            ("LEFTPADDING", (0, 0), (-1, -1), 4),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 4),
+        ]
+        if rows_data:
+            for r_i, (r_cells, stat_bg) in enumerate(rows_data, start=1):
+                table_rows.append(r_cells)
+                if r_i % 2 == 0:
+                    t_styles.append(("BACKGROUND", (0, r_i), (4, r_i), ALT_BG))
+                t_styles.append(("BACKGROUND", (5, r_i), (5, r_i), stat_bg))
+            # Baris Total
+            tot_row_idx = len(table_rows)
+            table_rows.append([
+                Paragraph("", st_cell_bc),
+                Paragraph(f"TOTAL ({n_petugas} Petugas)", st_cell_b),
+                Paragraph(f"{tot_hadir}/{n_petugas} ({pct_h}%)", st_cell_bc),
+                Paragraph(f"{tot_foto}/{n_petugas} ({pct_d}%)", st_cell_bc),
+                Paragraph(f"3/3: {tot_file3} | Min 1: {tot_file_any}", st_cell_bc),
+                Paragraph(f"Lengkap: {tot_lengkap}", st_cell_bc),
+            ])
+            t_styles.append(("BACKGROUND", (0, tot_row_idx), (-1, tot_row_idx), colors.HexColor("#e2f0e6")))
+            t_styles.append(("LINEABOVE", (0, tot_row_idx), (-1, tot_row_idx), 1.0, HEADER_BG))
+        else:
+            table_rows.append([Paragraph("Belum ada data petugas.", st_cell_c)] + [""] * 5)
+            t_styles.append(("SPAN", (0, 1), (5, 1)))
+
+        main_tbl = Table(table_rows, colWidths=[9 * mm, 48 * mm, 27 * mm, 24 * mm, 50 * mm, 24 * mm], repeatRows=1)
+        main_tbl.setStyle(TableStyle(t_styles))
+        story.append(main_tbl)
+
+    else:
+        # MODE PERIODE (Rekap Rentang Tanggal)
+        sel_indices = [i for i, d in enumerate(all_dates) if s_iso <= d["iso_date"] <= e_iso]
+        n_days = len(sel_indices)
+        sum_p = sum_f = sum_fl = 0.0
+        petugas_rows_pdf = []
+        date_agg = {i: {"hadir": 0, "foto": 0, "file3": 0, "lengkap": 0} for i in sel_indices}
+
+        for idx, row in enumerate(matrix, start=1):
+            c_pres = c_foto = c_file = c_u = c_k = c_i = c_lengkap = 0
+            for di in sel_indices:
+                cell = row["cells"][di]
+                if cell["has_presensi"]:
+                    c_pres += 1
+                    date_agg[di]["hadir"] += 1
+                if cell["has_foto"]:
+                    c_foto += 1
+                    date_agg[di]["foto"] += 1
+                if cell["has_usaha"]:
+                    c_u += 1
+                if cell["has_keluarga"]:
+                    c_k += 1
+                if cell["has_individu"]:
+                    c_i += 1
+                c_file += cell["file_count"]
+                if cell["file_count"] == 3:
+                    date_agg[di]["file3"] += 1
+                if cell["score"] == 5:
+                    c_lengkap += 1
+                    date_agg[di]["lengkap"] += 1
+
+            p_pres = round(c_pres / n_days * 100, 1) if n_days else 0.0
+            p_foto = round(c_foto / n_days * 100, 1) if n_days else 0.0
+            p_file = round(c_file / (n_days * 3) * 100, 1) if n_days else 0.0
+            p_all = round((c_pres + c_foto + c_file) / (n_days * 5) * 100, 1) if n_days else 0.0
+            sum_p += p_pres
+            sum_f += p_foto
+            sum_fl += p_file
+
+            cap_bg = GREEN_BG if p_all >= 80 else (YELLOW_BG if p_all >= 40 else RED_BG)
+            cap_col = "#157347" if p_all >= 80 else ("#997404" if p_all >= 40 else "#b02a37")
+            nama_html = f"<b>{xml_escape(row['nama_petugas'])}</b><br/><font size='6.8' color='#6c757d'>{xml_escape(row['kabupaten_kota'])} ({row['sls_count']} SLS)</font>"
+            petugas_rows_pdf.append((
+                [
+                    Paragraph(str(idx), st_cell_c),
+                    Paragraph(nama_html, st_cell),
+                    Paragraph(f"<b>{c_pres}/{n_days}</b> hari<br/><font size='6.8' color='#495057'>({p_pres}%)</font>", st_cell_c),
+                    Paragraph(f"<b>{c_foto}/{n_days}</b> hari<br/><font size='6.8' color='#495057'>({p_foto}%)</font>", st_cell_c),
+                    Paragraph(f"<b>{c_file}/{n_days * 3}</b> file ({p_file}%)<br/><font size='6.8' color='#495057'>U:{c_u} | K:{c_k} | I:{c_i}</font>", st_cell_c),
+                    Paragraph(f"<b>{c_lengkap}/{n_days}</b>", st_cell_c),
+                    Paragraph(f"<font color='{cap_col}'><b>{p_all}%</b></font>", st_cell_c),
+                ],
+                cap_bg,
+            ))
+
+        avg_p = round(sum_p / n_petugas, 1) if n_petugas else 0.0
+        avg_f = round(sum_f / n_petugas, 1) if n_petugas else 0.0
+        avg_fl = round(sum_fl / n_petugas, 1) if n_petugas else 0.0
+
+        kpi_tbl = Table(
+            [[
+                Paragraph(f"Total Petugas<br/><font size='11' color='#212529'><b>{n_petugas} Orang</b></font><br/><font size='6.8' color='#6c757d'>{n_days} Hari Kerja</font>", st_kpi_lbl),
+                Paragraph(f"Rata-rata Kehadiran<br/><font size='11' color='#157347'><b>{avg_p}%</b></font><br/><font size='6.8' color='#6c757d'>Presensi Harian</font>", st_kpi_lbl),
+                Paragraph(f"Rata-rata Dokumentasi<br/><font size='11' color='#0d6efd'><b>{avg_f}%</b></font><br/><font size='6.8' color='#6c757d'>Foto Kegiatan</font>", st_kpi_lbl),
+                Paragraph(f"Rata-rata Upload File<br/><font size='11' color='#b45309'><b>{avg_fl}%</b></font><br/><font size='6.8' color='#6c757d'>Usaha / Kel / Ind</font>", st_kpi_lbl),
+            ]],
+            colWidths=[45.5 * mm] * 4,
+        )
+        kpi_tbl.setStyle(TableStyle([
+            ("BACKGROUND", (0, 0), (-1, -1), colors.HexColor("#f8fafc")),
+            ("BOX", (0, 0), (0, 0), 0.6, BORDER_C),
+            ("BOX", (1, 0), (1, 0), 0.6, BORDER_C),
+            ("BOX", (2, 0), (2, 0), 0.6, BORDER_C),
+            ("BOX", (3, 0), (3, 0), 0.6, BORDER_C),
+            ("TOPPADDING", (0, 0), (-1, -1), 5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+        ]))
+        story.append(kpi_tbl)
+        story.append(Spacer(1, 4 * mm))
+        story.append(Paragraph("A. Rekap Kelengkapan Administrasi Per Petugas", st_sec))
+
+        p_table_rows = [[
+            Paragraph("No", st_th),
+            Paragraph("Nama Petugas & Wilayah", st_th),
+            Paragraph("Kehadiran<br/>(Presensi)", st_th),
+            Paragraph("Dokumentasi<br/>Foto", st_th),
+            Paragraph("Upload File Matching<br/>(Usaha / Kel / Ind)", st_th),
+            Paragraph("Hari<br/>Lengkap", st_th),
+            Paragraph("Total<br/>Skor", st_th),
+        ]]
+        p_styles = [
+            ("BACKGROUND", (0, 0), (-1, 0), HEADER_BG),
+            ("GRID", (0, 0), (-1, -1), 0.45, BORDER_C),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+            ("LEFTPADDING", (0, 0), (-1, -1), 3.5),
+            ("RIGHTPADDING", (0, 0), (-1, -1), 3.5),
+        ]
+        if petugas_rows_pdf:
+            for r_i, (r_cells, cap_bg) in enumerate(petugas_rows_pdf, start=1):
+                p_table_rows.append(r_cells)
+                if r_i % 2 == 0:
+                    p_styles.append(("BACKGROUND", (0, r_i), (5, r_i), ALT_BG))
+                p_styles.append(("BACKGROUND", (6, r_i), (6, r_i), cap_bg))
+        else:
+            p_table_rows.append([Paragraph("Belum ada data petugas.", st_cell_c)] + [""] * 6)
+            p_styles.append(("SPAN", (0, 1), (6, 1)))
+
+        tbl_p = Table(p_table_rows, colWidths=[9 * mm, 47 * mm, 26 * mm, 26 * mm, 40 * mm, 18 * mm, 16 * mm], repeatRows=1)
+        tbl_p.setStyle(TableStyle(p_styles))
+        story.append(tbl_p)
+
+        # Bagian B: Ringkasan Per Tanggal
+        story.append(Spacer(1, 5 * mm))
+        story.append(Paragraph("B. Ringkasan Kelengkapan Harian Per Tanggal", st_sec))
+        active_date_indices = [
+            di for di in sel_indices
+            if (date_agg[di]["hadir"] + date_agg[di]["foto"] + date_agg[di]["file3"]) > 0
+        ]
+        show_indices = active_date_indices if (active_date_indices and len(sel_indices) > 10) else sel_indices
+
+        d_table_rows = [[
+            Paragraph("No", st_th),
+            Paragraph("Hari, Tanggal", st_th),
+            Paragraph("Hadir / Presensi", st_th),
+            Paragraph("Ada Dokumentasi", st_th),
+            Paragraph("Upload 3 File", st_th),
+            Paragraph("Lengkap Semua (5/5)", st_th),
+        ]]
+        d_styles = [
+            ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#0f5132")),
+            ("GRID", (0, 0), (-1, -1), 0.45, BORDER_C),
+            ("VALIGN", (0, 0), (-1, -1), "MIDDLE"),
+            ("TOPPADDING", (0, 0), (-1, -1), 3.5),
+            ("BOTTOMPADDING", (0, 0), (-1, -1), 3.5),
+        ]
+        for idx_d, di in enumerate(show_indices, start=1):
+            d_obj = all_dates[di]
+            ag = date_agg[di]
+            ph = round(ag["hadir"] / n_petugas * 100, 1) if n_petugas else 0.0
+            pf = round(ag["foto"] / n_petugas * 100, 1) if n_petugas else 0.0
+            pfl = round(ag["file3"] / n_petugas * 100, 1) if n_petugas else 0.0
+            pl = round(ag["lengkap"] / n_petugas * 100, 1) if n_petugas else 0.0
+            d_table_rows.append([
+                Paragraph(str(idx_d), st_cell_c),
+                Paragraph(xml_escape(d_obj["full_label"]), st_cell),
+                Paragraph(f"<b>{ag['hadir']}/{n_petugas}</b> ({ph}%)", st_cell_c),
+                Paragraph(f"<b>{ag['foto']}/{n_petugas}</b> ({pf}%)", st_cell_c),
+                Paragraph(f"<b>{ag['file3']}/{n_petugas}</b> ({pfl}%)", st_cell_c),
+                Paragraph(f"<b>{ag['lengkap']}/{n_petugas}</b> ({pl}%)", st_cell_c),
+            ])
+            if idx_d % 2 == 0:
+                d_styles.append(("BACKGROUND", (0, idx_d), (-1, idx_d), ALT_BG))
+
+        tbl_d = Table(d_table_rows, colWidths=[10 * mm, 56 * mm, 29 * mm, 29 * mm, 29 * mm, 29 * mm], repeatRows=1)
+        tbl_d.setStyle(TableStyle(d_styles))
+        story.append(tbl_d)
+        if len(show_indices) < len(sel_indices):
+            story.append(Spacer(1, 2 * mm))
+            story.append(Paragraph(
+                f"<i>* Menampilkan {len(show_indices)} tanggal yang sudah memiliki aktivitas input dari total {len(sel_indices)} hari dalam periode terpilih.</i>",
+                st_note,
+            ))
+
+    # Keterangan + Blok Pengesahan
+    story.append(Spacer(1, 4 * mm))
+    story.append(Paragraph(
+        "<b>Keterangan:</b> Komponen kelengkapan harian terdiri dari 5 indikator: (1) Presensi/Kehadiran, "
+        "(2) Foto Dokumentasi, dan (3-5) 3 File Matching (U = Usaha, K = Keluarga, I = Individu). "
+        "Status <b>LENGKAP</b> jika kelima indikator telah terpenuhi.",
+        st_note,
+    ))
+    story.append(Spacer(1, 8 * mm))
+
+    ttd_block = Table(
+        [[
+            Paragraph("", st_meta),
+            Paragraph(
+                f"Dicetak pada {xml_escape(format_tgl_indo(now_dt.strftime('%Y-%m-%d')))}<br/>"
+                f"Administrator / Pengawas,<br/><br/><br/><br/>"
+                f"<b>{xml_escape(admin_name)}</b>",
+                ParagraphStyle("TtdA4", parent=st_meta, alignment=TA_CENTER, leading=12),
+            ),
+        ]],
+        colWidths=[112 * mm, 70 * mm],
+    )
+    ttd_block.setStyle(TableStyle([
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+    ]))
+    story.append(KeepTogether([ttd_block]))
+
+    doc.build(story, canvasmaker=_NumberedA4Canvas)
+    return buf.getvalue()
+
+
+@app.get("/admin/monitoring/export-pdf")
+def admin_export_monitoring_pdf(
+    scope: str = "harian",
+    target_date: str = "",
+    start_date: str = "2026-12-09",
+    end_date: str = "2026-12-31",
+    filter_kab: str = "",
+    session_token: Optional[str] = Cookie(default=None)
+):
+    admin = get_current_user(session_token)
+    if not admin or admin["role"] != "admin":
+        raise HTTPException(status_code=403, detail="Forbidden")
+
+    m = build_admin_monitoring(filter_kab=filter_kab, monitor_view="semua")
+    pdf_bytes = _generate_monitoring_pdf_a4(
+        monitoring=m,
+        admin_user=admin,
+        scope=scope,
+        target_date=target_date,
+        start_date=start_date,
+        end_date=end_date,
+    )
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    tag = f"Harian_{target_date or date.today().isoformat()}" if scope != "periode" else f"Periode_{start_date}_sd_{end_date}"
+    filename = f"Rekap_Monitoring_Administrasi_A4_{tag}_{stamp}.pdf"
+    log_admin_activity(
+        admin,
+        "EXPORT_MONITORING_PDF",
+        target=filename,
+        detail=f"Admin mengunduh rekap PDF A4 Monitoring Petugas (mode={scope}, wilayah={filter_kab or 'Semua'})",
+    )
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
